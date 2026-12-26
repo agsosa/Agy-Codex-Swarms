@@ -1372,6 +1372,42 @@ h2 {
 }
 .uc-forecast .uc-sub-note { cursor: help; }
 
+.uc-headroom-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-top: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.35;
+  border: 1px solid transparent;
+  cursor: help;
+}
+.uc-headroom-sep { opacity: 0.65; }
+.uc-headroom-surge {
+  background: color-mix(in srgb, var(--violet) 16%, transparent);
+  color: var(--violet);
+  border-color: color-mix(in srgb, var(--violet) 34%, transparent);
+}
+.uc-headroom-normal {
+  background: var(--ok-bg);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+}
+.uc-headroom-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 34%, transparent);
+}
+.uc-headroom-crit {
+  background: var(--err-bg);
+  color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 36%, transparent);
+}
+
 /* Unified Horizontal Fuel Track & Device Split */
 .uc-track {
   overflow: hidden;
@@ -3761,4 +3797,78 @@ h2 {
 .res-mini-sel {
   min-width: 112px;
   font-size: 11.5px;
+}
+
+.res-burn-strip {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.res-burn-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-3);
+}
+
+.res-doctor-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.res-doctor-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.res-doctor-ok {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--ok-bg);
+  color: var(--ok);
+  border: 1px solid color-mix(in srgb, var(--ok) 28%, transparent);
+}
+
+.res-doctor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+  gap: 9px;
+}
+
+.res-doctor-card {
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: 8px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.res-doctor-card.is-critical { border-left-color: var(--err); }
+.res-doctor-card.is-warn { border-left-color: var(--warn); }
+.res-doctor-card.is-info { border-left-color: var(--accent); }
+
+.res-doctor-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.res-doctor-rec {
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+  color: var(--fg);
 }
