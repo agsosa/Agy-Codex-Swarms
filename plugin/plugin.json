@@ -1,12 +1,12 @@
 {
   "name": "agy-codex-swarms",
   "displayName": "Agy-Codex-Swarms",
-  "description": "Assign files to Codex and Gemini workers in separate Git worktrees, then review and merge their changes.",
-  "version": "1.0.0",
+  "description": "Assign files to Codex, Gemini, and Claude (Opus 5.6 / Sonnet 5.6 / Haiku 5.5) workers in separate Git worktrees with quota-aware tiered routing, then review and merge their changes.",
+  "version": "1.1.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Start a Codex Swarm and list available Astra models",
-    "Have two gpt-6.3-astra workers build and test a feature in separate worktrees",
-    "Check the swarm, review diffs, and merge ready worktrees"
+    "Start a Swarm and list available Codex, Gemini, and Claude models",
+    "Run a hybrid Claude Sonnet 5.6 + Codex Astra 6.3 team in separate worktrees and review diffs",
+    "Check swarm status, quota posture, and merge ready worktrees"
   ]
 }

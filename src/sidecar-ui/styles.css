@@ -17,6 +17,7 @@
   --warn: #f59e0b;
   --gold: #f6b94c;
   --violet: #bf9bff;
+  --claude: #e08256;
   --warn-bg: rgba(245, 158, 11, 0.15);
   --err: var(--error, #f87171);
   --err-bg: rgba(248, 113, 113, 0.15);
@@ -29,6 +30,7 @@
   --border: rgba(15, 23, 42, 0.12);
   --gold: #945900;
   --violet: #7140bf;
+  --claude: #b8562b;
 }
 
 * {
@@ -185,9 +187,10 @@ html, body {
 .pill-err { background: var(--err-bg); border-color: transparent; color: var(--err); }
 
 .pill-gemini, .pill-overseer { --tint: var(--violet); }
+.pill-claude { --tint: var(--claude); }
 .pill-lead { --tint: var(--gold); }
 .pill-codex { --tint: var(--accent); }
-.pill-gemini, .pill-overseer, .pill-lead, .pill-codex {
+.pill-gemini, .pill-claude, .pill-overseer, .pill-lead, .pill-codex {
   color: var(--tint);
   background: color-mix(in srgb, var(--tint) 11%, transparent);
   border-color: color-mix(in srgb, var(--tint) 36%, transparent);
@@ -2061,6 +2064,11 @@ option { background-color: var(--bg-2); color: var(--fg); }
   color: var(--violet);
   border: 1px solid color-mix(in srgb, var(--violet) 35%, transparent);
 }
+.msg-avatar.is-claude {
+  background: color-mix(in srgb, var(--claude) 16%, var(--bg));
+  color: var(--claude);
+  border: 1px solid color-mix(in srgb, var(--claude) 35%, transparent);
+}
 .msg-avatar.is-codex {
   background: color-mix(in srgb, var(--accent) 14%, var(--bg));
   color: var(--accent);
@@ -2363,6 +2371,11 @@ option { background-color: var(--bg-2); color: var(--fg); }
   background: color-mix(in srgb, var(--violet) 13%, transparent);
   border: 1px solid color-mix(in srgb, var(--violet) 32%, transparent);
 }
+.mc-model.is-claude {
+  color: var(--claude);
+  background: color-mix(in srgb, var(--claude) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--claude) 32%, transparent);
+}
 .mc-focus {
   font-size: 11.6px;
   line-height: 1.42;
@@ -2556,6 +2569,7 @@ option { background-color: var(--bg-2); color: var(--fg); }
 .picker-pill.is-killed { opacity: 0.62; }
 .picker-rt { display: inline-flex; align-items: center; opacity: 0.85; }
 .picker-rt.is-gemini { color: var(--violet); }
+.picker-rt.is-claude { color: var(--claude); }
 .picker-rt.is-codex { color: var(--accent); }
 .picker-grp { font-size: 11px; font-weight: 500; opacity: 0.85; }
 
@@ -2719,6 +2733,7 @@ option { background-color: var(--bg-2); color: var(--fg); }
 .ic-rt-svg { width: 13px; height: 13px; flex: none; display: block; }
 .ic-author-icon { display: inline-flex; align-items: center; justify-content: center; }
 .ic-author-icon.is-gemini { color: var(--violet); }
+.ic-author-icon.is-claude { color: var(--claude); }
 .ic-author-icon.is-codex { color: var(--accent); }
 .ic-time {
   font-family: var(--mono);

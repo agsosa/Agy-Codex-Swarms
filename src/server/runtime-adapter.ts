@@ -141,17 +141,72 @@ export const DEFAULT_GEMINI_MODELS: CodexModelInfo[] = [
   },
 ];
 
+/**
+ * Default model catalog for Claude workers launched via Claude Code CLI (`claude`).
+ */
+export const DEFAULT_CLAUDE_MODELS: CodexModelInfo[] = [
+  {
+    id: 'claude-opus-5-6',
+    displayName: 'Claude Opus 5.6',
+    description: 'Flagship Claude model via Claude subscription for complex architecture, deep coding, review, and hard debugging.',
+    runtime: 'claude',
+    isDefault: true,
+    hidden: false,
+    defaultReasoningEffort: 'high',
+    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+  },
+  {
+    id: 'claude-sonnet-5-6',
+    displayName: 'Claude Sonnet 5.6',
+    description: 'Balanced high-speed Claude model for everyday implementation, refactors, tests, and parallel worktrees.',
+    runtime: 'claude',
+    isDefault: false,
+    hidden: false,
+    defaultReasoningEffort: 'medium',
+    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+  },
+  {
+    id: 'claude-haiku-5-5',
+    displayName: 'Claude Haiku 5.5',
+    description: 'Fast, lightweight Claude model for quick discovery, verification, summaries, and bounded chores.',
+    runtime: 'claude',
+    isDefault: false,
+    hidden: false,
+    defaultReasoningEffort: 'medium',
+    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+  },
+];
+
+export function normalizeRuntime(rt?: unknown): WorkerRuntime {
+  if (rt === 'gemini') return 'gemini';
+  if (rt === 'claude') return 'claude';
+  return 'codex';
+}
+
 export function defaultEffortForModel(modelId?: string | null, cliDefault?: string | null): string {
   const m = String(modelId ?? '').trim().toLowerCase();
   if (m === 'gpt-6.3-astra') return 'xhigh';
   if (m === 'gemini-4-neon' || m === 'neon') return 'xhigh';
   if (m === 'gemini-helium' || m === 'helium') return 'xhigh';
+  if (m === 'claude-opus-5-6' || m === 'opus') return 'high';
+  if (m === 'claude-sonnet-5-6' || m === 'sonnet') return 'medium';
+  if (m === 'claude-haiku-5-5' || m === 'haiku') return 'medium';
   const fallback = String(cliDefault ?? '').trim();
   return fallback || 'medium';
 }
 
 export function inferRuntimeFromModel(modelId?: string | null): WorkerRuntime {
   const m = String(modelId ?? '').trim().toLowerCase();
+  if (
+    m.startsWith('claude-') ||
+    m === 'opus' ||
+    m === 'sonnet' ||
+    m === 'haiku' ||
+    m === 'fable' ||
+    /^(opus|sonnet|haiku|fable)[-_.]/.test(m)
+  ) {
+    return 'claude';
+  }
   if (
     m.startsWith('gemini-') ||
     m === 'neon' ||

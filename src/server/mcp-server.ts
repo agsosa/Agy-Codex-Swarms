@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { ensureImageThumbnailAsync } from './artifact-media.js';
 import { inferArtifactKind, isReservedChannel } from './board-store.js';
 import { SwarmOrchestrator } from './orchestrator.js';
+import { formatQuotaPostureLines } from './quota-policy.js';
 import { assertNoUnknownKeys } from './schema-strict.js';
 import type { BoardMessage, SwarmArtifact, SwarmMember, SwarmSnapshot, WorkerEvent } from './types.js';
 import type { WorktreeDiffResult } from './worktree-manager.js';
@@ -46,7 +47,7 @@ const statusOptions = {
 type StatusOptions = { include_killed?: boolean; include_other_swarms?: boolean; compact?: boolean };
 const scopedSnapshot = { tail: 5, includeMemberStates: false, includeOtherSwarms: false, compactSwarms: true };
 const leadsOnly = z.boolean().optional().describe('Only main, leads, overseer and @coordinator or @all mentions (default false).');
-const runtime = z.enum(['codex', 'gemini']);
+const runtime = z.enum(['codex', 'gemini', 'claude']);
 const completionGateSchema = strictInput({
   require_artifact: z.boolean().optional(),
   required_tags: z.array(z.string()).optional(),
@@ -189,16 +190,27 @@ function fmtDurationShort(sec: number | null): string {
 
 function summarizeQuotaLine(snap: SwarmSnapshot): string | null {
   const q = snap.quota;
-  if (!q?.available || !q.primary || q.primary.windows.length === 0) return null;
+  if (!q) return null;
+  const fmtBucket = (label: string, bucket: typeof q.primary | undefined, planSuffix = ''): string | null => {
+    if (!bucket || bucket.windows.length === 0) return null;
+    const parts = bucket.windows.map((w) => {
+      const rate =
+        w.drainRatePerHour !== null && w.drainRatePerHour > 0 ? `${w.drainRatePerHour.toFixed(1)}%/h` : '0%/h';
+      const reset = w.secondsUntilReset !== null ? `, resets in ${fmtDurationShort(w.secondsUntilReset)}` : '';
+      const warn = w.willExceedBeforeReset && w.hoursToLimit !== null ? ` [hits cap in ~${w.hoursToLimit}h]` : '';
+      return `${w.label} ${w.usedPercent}% used (${rate}${reset})${warn}`;
+    });
+    return `${label}${planSuffix}: ${parts.join(' | ')}`;
+  };
   const plan = q.planType ? ` (${q.planType})` : '';
-  const parts = q.primary.windows.map((w) => {
-    const rate =
-      w.drainRatePerHour !== null && w.drainRatePerHour > 0 ? `${w.drainRatePerHour.toFixed(1)}%/h` : '0%/h';
-    const reset = w.secondsUntilReset !== null ? `, resets in ${fmtDurationShort(w.secondsUntilReset)}` : '';
-    const warn = w.willExceedBeforeReset && w.hoursToLimit !== null ? ` [hits cap in ~${w.hoursToLimit}h]` : '';
-    return `${w.label} ${w.usedPercent}% used (${rate}${reset})${warn}`;
-  });
-  return `Quota${plan}: ${parts.join(' | ')}`;
+  const rows = [
+    q.available ? fmtBucket('Codex', q.primary, plan) : null,
+    q.geminiAvailable ? fmtBucket('Gemini', q.gemini) : null,
+    q.claudeAvailable ? fmtBucket('Claude', q.claude) : null,
+  ].filter(Boolean) as string[];
+  if (rows.length === 0) return null;
+  const postureLines = formatQuotaPostureLines(q);
+  return [`Quota — ${rows.join(' || ')}`, ...postureLines].join('\n');
 }
 
 function artifactLabel(a: SwarmArtifact): string {
@@ -226,10 +238,17 @@ function visibleGroups(sw: NonNullable<SwarmSnapshot['swarm']>, includeKilled = 
 function summarizeSnapshotForModel(snap: SwarmSnapshot, opts: StatusOptions): string {
   const { include_killed: includeKilled, include_other_swarms: fleet, compact } = opts;
   const agy = snap.runtimes?.gemini;
+  const claudeBin = snap.runtimes?.claude;
   const gemini = `Gemini: ${agy?.available ? 'agy ' + (agy.version ?? '?') : 'not installed'}`;
+  const claude = `Claude: ${claudeBin?.available ? 'claude ' + (claudeBin.version ?? '?') : 'not installed'}`;
   if (!snap.swarm) {
     const ver = snap.codex ? `codex ${snap.codex.version}` : 'codex idle';
-    const info = [compact ? null : ver, compact ? null : gemini, fleet ? `${snap.swarms.length} total swarm(s)` : null].filter(Boolean);
+    const info = [
+      compact ? null : ver,
+      compact ? null : gemini,
+      compact ? null : claude,
+      fleet ? `${snap.swarms.length} total swarm(s)` : null,
+    ].filter(Boolean);
     return `No active Codex swarm selected${info.length ? ' (' + info.join(', ') + ')' : ''}. Call codex_swarm_init to start one.`;
   }
   const live = snap.swarm.members.filter(m => !m.killed && m.status !== 'killed');
@@ -241,6 +260,7 @@ function summarizeSnapshotForModel(snap: SwarmSnapshot, opts: StatusOptions): st
     !compact && snap.swarm.conversationId && `Orchestrator Conversation: ${snap.swarm.conversationId}`,
     !compact && `Codex: ${snap.codex ? `${snap.codex.version} (${snap.codex.source})` : 'initializing'}`,
     !compact && gemini,
+    !compact && claude,
     `Board head: #${snap.swarm.head} | Workers: ${live.length} live, ${active} working, ${waiting} waiting, ${snap.swarm.approvals.length} pending approval(s)`,
     fleet && `Swarms: ${snap.swarms.length} total`,
   ].filter(Boolean) as string[];
@@ -275,7 +295,7 @@ function summarizeSnapshotForModel(snap: SwarmSnapshot, opts: StatusOptions): st
     const act = m.activity ? ` — ${m.activity}` : '';
     const labels = [
       m.tier === 'sub_orchestrator' ? 'lead' : m.tier === 'overseer' ? 'overseer' : '',
-      m.runtime === 'gemini' ? 'gemini' : '',
+      m.runtime === 'gemini' ? 'gemini' : m.runtime === 'claude' ? 'claude' : '',
       m.parent ? `parent=@${m.parent}` : '',
       m.overseerMode ? `overseerMode=${m.overseerMode}` : '',
     ].filter(Boolean);
@@ -450,6 +470,7 @@ function compactSnapshotForStatus(snap: SwarmSnapshot, opts: StatusOptions): Rec
       codex: snap.codex,
       codexConnected: snap.codexConnected,
       geminiConnected: snap.geminiConnected,
+      claudeConnected: snap.claudeConnected,
       runtimes: snap.runtimes,
       ...(fleet && { storageStats: snap.storageStats }),
       quota: snap.quota,
@@ -987,8 +1008,8 @@ export function createAgyCodexSwarmsMcpServer(opts: {
   server.registerTool(
     'codex_swarm_models',
     {
-      title: 'List Codex and Gemini Models',
-      description: 'List local Codex and Gemini runtime availability and model reasoning efforts.',
+      title: 'List Codex, Gemini, and Claude Models',
+      description: 'List local Codex, Gemini (agy), and Claude Code runtime availability and model reasoning efforts.',
       inputSchema: strictInput({
         include_hidden: z.boolean().optional().describe('Include hidden/internal models.'),
       }),
@@ -2349,6 +2370,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
         limit: z.number().int().min(1).max(180).optional(),
         codex_cycle_key: z.string().optional(),
         gemini_cycle_key: z.string().optional(),
+        claude_cycle_key: z.string().optional(),
         refresh: z.boolean().optional(),
       },
       _meta: APP_ONLY,
@@ -2370,6 +2392,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           limit: args.limit,
           codexCycleKey: args.codex_cycle_key ?? null,
           geminiCycleKey: args.gemini_cycle_key ?? null,
+          claudeCycleKey: args.claude_cycle_key ?? null,
         });
         return okJson('ok', data as unknown as Record<string, unknown>, MAX_MCP_UI_RESPONSE_BYTES);
       } catch (err) {

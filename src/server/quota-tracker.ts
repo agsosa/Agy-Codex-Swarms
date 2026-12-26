@@ -26,6 +26,8 @@ interface RawRateLimitSnapshot {
   limitId?: string | null;
   limitName?: string | null;
   planType?: string | null;
+  runtime?: WorkerRuntime;
+  precision?: 'integer' | 'float';
   primary?: RawRateLimitWindow | null;
   secondary?: RawRateLimitWindow | null;
   credits?: RawCreditsSnapshot | null;
@@ -87,6 +89,7 @@ interface PersistedQuotaFile {
   ordinaryUsageAllowed: boolean | null;
   resetCreditsAvailable: number | null;
   geminiUpdatedAt?: string | null;
+  claudeUpdatedAt?: string | null;
   buckets: Record<string, StoredBucketState>;
   samples: QuotaSample[];
   activeSessions?: Partial<Record<WorkerRuntime, ActiveSessionAnchor>>;
@@ -146,12 +149,18 @@ function windowKey(limitId: string, windowDurationMins: number): string {
 
 function runtimeOfLimit(limitId: string, explicit?: WorkerRuntime): WorkerRuntime {
   if (explicit) return explicit;
-  return limitId === 'gemini' || limitId.startsWith('gemini') ? 'gemini' : 'codex';
+  if (limitId === 'gemini' || limitId.startsWith('gemini')) return 'gemini';
+  if (limitId === 'claude' || limitId.startsWith('claude')) return 'claude';
+  return 'codex';
 }
 
 function extractWindows(raw: RawRateLimitSnapshot): StoredWindowState[] {
   const out: StoredWindowState[] = [];
   const seenMins = new Set<number>();
+  const precision: 'integer' | 'float' =
+    raw.precision === 'float' || raw.runtime === 'claude' || raw.limitId === 'claude'
+      ? 'float'
+      : 'integer';
   for (const w of [raw.primary, raw.secondary]) {
     if (!w || typeof w.usedPercent !== 'number' || !Number.isFinite(w.usedPercent)) continue;
     const mins =
@@ -167,13 +176,14 @@ function extractWindows(raw: RawRateLimitSnapshot): StoredWindowState[] {
       typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) && w.resetsAt > 0
         ? Math.round(w.resetsAt)
         : null;
+    const clampedPct = Math.max(0, Math.min(100, w.usedPercent));
     out.push({
       id: label,
       label,
       windowDurationMins: mins,
-      usedPercent: Math.max(0, Math.min(100, Math.round(w.usedPercent))),
+      usedPercent: precision === 'float' ? round2(clampedPct) : Math.round(clampedPct),
       resetsAtUnix,
-      precision: 'integer',
+      precision,
     });
   }
   // Shortest window first (e.g. 5h before 7d)
@@ -197,7 +207,7 @@ function parseBucket(raw: RawRateLimitSnapshot, fallbackId = 'codex', prev?: Sto
     limitId,
     limitName: raw.limitName !== undefined ? (raw.limitName ? String(raw.limitName) : null) : prev?.limitName ?? null,
     planType: raw.planType ? String(raw.planType) : prev?.planType ?? null,
-    runtime: runtimeOfLimit(limitId, prev?.runtime),
+    runtime: runtimeOfLimit(limitId, raw.runtime ?? prev?.runtime),
     windows: windows.length > 0 ? windows : prev?.windows ?? [],
     credits,
     rateLimitReachedType:
@@ -303,7 +313,8 @@ export function computeWindowTelemetry(
     remoteUsedPercent?: number;
   },
 ): QuotaWindowTelemetry {
-  const precision = win.precision ?? (limitId === 'gemini' || limitId === 'antigravity-3p' ? 'float' : 'integer');
+  const precision =
+    win.precision ?? (limitId === 'gemini' || limitId === 'antigravity-3p' || limitId === 'claude' ? 'float' : 'integer');
   const runtime = opts?.runtime ?? runtimeOfLimit(limitId);
   const currentUsed =
     opts?.highWaterPercent !== undefined && opts.highWaterPercent !== null
@@ -514,8 +525,10 @@ export class QuotaTracker {
   private resetCreditsAvailable: number | null = null;
   private updatedAt: string | null = null;
   private geminiUpdatedAt: string | null = null;
+  private claudeUpdatedAt: string | null = null;
   private lastError: string | null = null;
   private geminiError: string | null = null;
+  private claudeError: string | null = null;
   private saveTimer: NodeJS.Timeout | null = null;
   private dirty = false;
   private analytics: UsageAnalyticsStore | null = null;
@@ -665,6 +678,7 @@ export class QuotaTracker {
       }
       if (typeof parsed.updatedAt === 'string') this.updatedAt = parsed.updatedAt;
       if (typeof parsed.geminiUpdatedAt === 'string') this.geminiUpdatedAt = parsed.geminiUpdatedAt;
+      if (typeof parsed.claudeUpdatedAt === 'string') this.claudeUpdatedAt = parsed.claudeUpdatedAt;
       if (parsed.buckets && typeof parsed.buckets === 'object') {
         for (const [k, b] of Object.entries(parsed.buckets)) {
           if (b && Array.isArray(b.windows)) this.buckets.set(k, b);
@@ -684,7 +698,7 @@ export class QuotaTracker {
           .slice(-MAX_SAMPLES);
       }
       if (parsed.activeSessions && typeof parsed.activeSessions === 'object') {
-        for (const rt of ['codex', 'gemini'] as const) {
+        for (const rt of ['codex', 'gemini', 'claude'] as const) {
           const s = parsed.activeSessions[rt];
           if (s && typeof s.startedAt === 'number' && typeof s.lastActivityAt === 'number') {
             this.activeSessions[rt] = {
@@ -734,7 +748,7 @@ export class QuotaTracker {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    if (!this.dirty || (!this.updatedAt && !this.geminiUpdatedAt)) return;
+    if (!this.dirty || (!this.updatedAt && !this.geminiUpdatedAt && !this.claudeUpdatedAt)) return;
     this.dirty = false;
     let tmp: string | null = null;
     try {
@@ -744,8 +758,9 @@ export class QuotaTracker {
       if (existsSync(this.filePath) && safeIsSymlink(this.filePath)) return;
       const payload: PersistedQuotaFile = {
         version: 2,
-        updatedAt: this.updatedAt ?? this.geminiUpdatedAt ?? new Date().toISOString(),
+        updatedAt: this.updatedAt ?? this.geminiUpdatedAt ?? this.claudeUpdatedAt ?? new Date().toISOString(),
         geminiUpdatedAt: this.geminiUpdatedAt,
+        claudeUpdatedAt: this.claudeUpdatedAt,
         planType: this.planType,
         ordinaryUsageAllowed: this.ordinaryUsageAllowed,
         resetCreditsAvailable: this.resetCreditsAvailable,
@@ -776,7 +791,7 @@ export class QuotaTracker {
     }
 
     const runtime = runtimeOfLimit(bucket.limitId, bucket.runtime);
-    const trackInAnalytics = bucket.limitId === 'codex' || bucket.limitId === 'gemini';
+    const trackInAnalytics = bucket.limitId === 'codex' || bucket.limitId === 'gemini' || bucket.limitId === 'claude';
 
     for (const win of bucket.windows) {
       const wKey = windowKey(bucket.limitId, win.windowDurationMins);
@@ -928,12 +943,18 @@ export class QuotaTracker {
   recordSparseNotification(params: Record<string, unknown>, nowMs = Date.now()): QuotaSnapshot {
     const raw = (params.rateLimits ?? params) as RawRateLimitSnapshot | null | undefined;
     if (!raw || typeof raw !== 'object') return this.getSnapshot(nowMs);
-    this.lastError = null;
-    this.updatedAt = new Date(nowMs).toISOString();
     const id = (raw.limitId && String(raw.limitId).trim()) || 'codex';
     const parsed = parseBucket(raw, id, this.buckets.get(id));
+    const tsIso = new Date(nowMs).toISOString();
+    if (parsed.limitId === 'claude' || parsed.runtime === 'claude') {
+      this.claudeError = null;
+      this.claudeUpdatedAt = tsIso;
+    } else {
+      this.lastError = null;
+      this.updatedAt = tsIso;
+      if (parsed.planType) this.planType = parsed.planType;
+    }
     this.buckets.set(parsed.limitId, parsed);
-    if (parsed.planType) this.planType = parsed.planType;
     this.appendSamplesForBucket(parsed, nowMs);
     this.scheduleSave();
     return this.getSnapshot(nowMs);
@@ -968,6 +989,10 @@ export class QuotaTracker {
     this.geminiError = err;
   }
 
+  recordClaudeError(err: string): void {
+    this.claudeError = err;
+  }
+
   private buildBucketTelemetry(b: StoredBucketState, nowMs: number): QuotaBucketTelemetry {
     const runtime = runtimeOfLimit(b.limitId, b.runtime);
     const session = this.activeSessions[runtime] ?? null;
@@ -982,7 +1007,9 @@ export class QuotaTracker {
         const highWaterPercent =
           hwm && sameResetCycle(hwm.resetsAtUnix, w.resetsAtUnix) ? hwm.usedPercent : null;
         const weeklyAttr =
-          w.windowDurationMins > 480 && (b.limitId === 'codex' || b.limitId === 'gemini') && this.analytics
+          w.windowDurationMins > 480 &&
+          (b.limitId === 'codex' || b.limitId === 'gemini' || b.limitId === 'claude') &&
+          this.analytics
             ? this.analytics.getCurrentWeeklyAttribution(runtime, w.resetsAtUnix, nowMs)
             : null;
         return computeWindowTelemetry(w, b.limitId, this.samples, nowMs, {
@@ -1005,7 +1032,7 @@ export class QuotaTracker {
 
   getSnapshot(nowMs = Date.now()): QuotaSnapshot {
     const codexBucketsRaw = Array.from(this.buckets.values())
-      .filter((b) => b.limitId !== 'gemini' && b.limitId !== 'antigravity-3p')
+      .filter((b) => b.limitId !== 'gemini' && b.limitId !== 'antigravity-3p' && b.limitId !== 'claude')
       .sort((a, b) => {
         if (a.limitId === 'codex') return -1;
         if (b.limitId === 'codex') return 1;
@@ -1017,6 +1044,8 @@ export class QuotaTracker {
 
     const geminiRaw = this.buckets.get('gemini');
     const gemini = geminiRaw ? this.buildBucketTelemetry(geminiRaw, nowMs) : null;
+    const claudeRaw = this.buckets.get('claude');
+    const claude = claudeRaw ? this.buildBucketTelemetry(claudeRaw, nowMs) : null;
     const tpRaw = this.buckets.get('antigravity-3p');
     const thirdParty = tpRaw ? this.buildBucketTelemetry(tpRaw, nowMs) : null;
 
@@ -1024,6 +1053,7 @@ export class QuotaTracker {
       ? {
           codex: this.analytics.getEfficiencySummary('codex'),
           gemini: this.analytics.getEfficiencySummary('gemini'),
+          claude: this.analytics.getEfficiencySummary('claude'),
         }
       : undefined;
 
@@ -1038,10 +1068,14 @@ export class QuotaTracker {
       geminiAvailable: Boolean(gemini && gemini.windows.length > 0),
       geminiUpdatedAt: this.geminiUpdatedAt,
       geminiError: this.geminiError,
+      claude,
+      claudeAvailable: Boolean(claude && claude.windows.length > 0),
+      claudeUpdatedAt: this.claudeUpdatedAt,
+      claudeError: this.claudeError,
       thirdParty,
       machineActivity: this.machineActivityProvider?.(),
       efficiency,
-      updatedAt: this.updatedAt ?? new Date(nowMs).toISOString(),
+      updatedAt: this.updatedAt ?? this.geminiUpdatedAt ?? this.claudeUpdatedAt ?? new Date(nowMs).toISOString(),
       error: this.lastError,
     };
   }

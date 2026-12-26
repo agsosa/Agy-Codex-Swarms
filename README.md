@@ -9,9 +9,9 @@
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
-**Run your own hybrid Gemini + OpenAI Codex multi-agent swarms inside Google Antigravity.**
+**Run your own hybrid Gemini + OpenAI Codex + Claude Code multi-agent swarms inside Google Antigravity.**
 
-Agy-Codex-Swarms turns a single Antigravity conversation into a coordinated engineering studio. Orchestrate flat specialist waves or multi-layered organizations where **Gemini (`Neon` / `Helium`)** and **Codex (`Astra 6.3`)** agents collaborate across firewalled channels, isolated Git worktrees, shared contracts, hardware-aware resource locks, and multimodal verification gates — all visualized live in a per-chat Sidecar pane and a fleet-wide Command Center.
+Agy-Codex-Swarms turns a single Antigravity conversation into a coordinated engineering studio. Orchestrate flat specialist waves or multi-layered organizations where **Gemini (`Neon` / `Helium`)**, **Codex (`Astra 6.3`)**, and **Claude Code (`Opus 5.6` / `Sonnet 5.6` / `Haiku 5.5`)** agents collaborate across firewalled channels, isolated Git worktrees, shared contracts, hardware-aware resource locks, quota-band cost guardrails, and multimodal verification gates — all visualized live in a per-chat Sidecar pane and a fleet-wide Command Center.
 
 ![Live Neural Swarm Graph](docs/screenshots/neural-graph.png)
 
@@ -31,6 +31,7 @@ Agy-Codex-Swarms turns a single Antigravity conversation into a coordinated engi
 - **Node.js 22+**
 - **Codex CLI** (auto-discovered from `CODEX_BIN`, `PATH`, global `@openai/codex`, VS Code Codex bundles, or `~/.codex/.sandbox-bin`)
 - **Optional — `agy` CLI** for spawning Gemini (`gemini-4-neon` / `gemini-helium`) workers alongside Codex workers
+- **Optional — `claude` CLI** (`@anthropic-ai/claude-code`, signed in to your Claude subscription) for spawning Claude (`claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`) workers with native `--resume`, `--fork-session`, `/compact`, MCP worker bridge, and live `rate_limit_event` quota telemetry
 
 ### Build & Install Locally
 ```bash
@@ -150,12 +151,15 @@ Monitor every swarm across all conversations from the **Codex Swarms** left-side
 - **Two-Surface Antigravity UI:**
   - **Per-Chat Sidecar (`sidecar://agy-codex-swarms/board/`):** Live Board, Members org grid, Progress Reports, Worker Inspector, and Neural Graph + Timeline Replay bound to the active conversation.
   - **Global Command Center (`codex_swarm_center`):** Fleet-wide MCP App (`ui://agy-codex-swarms/center.html`) in the left sidebar.
-- **Dual Runtimes:**
+- **Triple Runtimes:**
   - **Codex (`codex app-server` v2 JSON-RPC):** Persistent local app-server exposing bidirectional `dynamicTools` (`swarm_post`, `swarm_read`, `swarm_status`, `swarm_lock`, `swarm_propose_split`, `swarm_submit_artifact`, `swarm_inspect_artifact`, etc.) with live rate-limit subscriptions.
   - **Gemini (`agy` CLI):** Persistent `agy acp` / `stream-json` sessions connected to the swarm through a scoped per-worker stdio MCP bridge (`worker-bridge-mcp.mjs`).
+  - **Claude Code (`claude` CLI):** Non-interactive `stream-json` sessions (`claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`) with `--strict-mcp-config` scoped to `worker-bridge-mcp.mjs`, `--resume`, `--fork-session`, `/compact`, read-only tool allowlisting, external local session detection (e.g. T3 Code / CLI), and live `rate_limit_event` quota ingestion.
+- **Quota Posture & Cost-Optimized Tiered Routing:** Evaluates live remaining headroom and reset countdowns across Codex, Gemini, and Claude (`NORMAL_OPTIMIZED`, `CONSERVATION_MODE`, `PRE_RESET_SURGE`, `CRITICAL_SURVIVAL_MODE`) and surfaces the healthiest runtime in `codex_swarm_status` and `systemAttention` alerts.
 - **Environment Overrides:**
   - `CODEX_BIN` — Explicit path to `codex` / `codex.exe`
   - `AGY_BIN` — Explicit path to the optional `agy` executable
+  - `CLAUDE_BIN` — Explicit path to the optional `claude` executable
   - `AGY_CODEX_SWARMS_DATA_DIR` — Override swarm & usage storage directory (defaults to `${PLUGIN_DATA}`)
   - `AGY_CODEX_SWARMS_PLUGIN_DIR` — Override plugin install target directory for `npm run install:plugin`
 

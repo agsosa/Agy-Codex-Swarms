@@ -80,6 +80,7 @@ interface StoredHourlyBucket {
   hourStartMs: number;
   codex: StoredRuntimeHour;
   gemini: StoredRuntimeHour;
+  claude: StoredRuntimeHour;
 }
 
 interface StoredWeeklyCycle {
@@ -527,6 +528,7 @@ export class UsageAnalyticsStore {
             hourStartMs,
             codex: readRuntimeHour(raw?.codex ?? {}),
             gemini: readRuntimeHour(raw?.gemini ?? {}),
+            claude: readRuntimeHour(raw?.claude ?? {}),
           });
         }
       }
@@ -536,7 +538,7 @@ export class UsageAnalyticsStore {
           if (!raw || typeof raw !== 'object' || !raw.cycleKey) continue;
           const loadedCycle: StoredWeeklyCycle = {
             cycleKey: String(raw.cycleKey),
-            runtime: raw.runtime === 'gemini' ? 'gemini' : 'codex',
+            runtime: raw.runtime === 'gemini' ? 'gemini' : raw.runtime === 'claude' ? 'claude' : 'codex',
             startedAtMs: Number(raw.startedAtMs ?? 0),
             resetsAtMs: typeof raw.resetsAtMs === 'number' ? raw.resetsAtMs : null,
             baselineUsedPct: Number(raw.baselineUsedPct ?? 0),
@@ -599,6 +601,9 @@ export class UsageAnalyticsStore {
         }
         if (typeof parsed.currentCycleKey.gemini === 'string') {
           this.currentCycleKey.gemini = parsed.currentCycleKey.gemini;
+        }
+        if (typeof parsed.currentCycleKey.claude === 'string') {
+          this.currentCycleKey.claude = parsed.currentCycleKey.claude;
         }
       }
       if (parsed.codexAccountDaily && typeof parsed.codexAccountDaily === 'object') {
@@ -680,6 +685,7 @@ export class UsageAnalyticsStore {
         hourStartMs: key,
         codex: emptyRuntimeHour(),
         gemini: emptyRuntimeHour(),
+        claude: emptyRuntimeHour(),
       };
       this.hours.set(key, bucket);
     }
@@ -993,7 +999,7 @@ export class UsageAnalyticsStore {
             if (!membersObj || typeof membersObj !== 'object') continue;
             for (const m of Object.values(membersObj)) {
               if (!m || typeof m !== 'object' || !m.name) continue;
-              const rt: WorkerRuntime = m.runtime === 'gemini' ? 'gemini' : 'codex';
+              const rt: WorkerRuntime = m.runtime === 'gemini' ? 'gemini' : m.runtime === 'claude' ? 'claude' : 'codex';
               const startMs = Date.parse(m.createdAt || m.updatedAt || '');
               const endMs = Date.parse(m.lastActivityAt || m.updatedAt || m.createdAt || '');
               if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
@@ -1059,8 +1065,8 @@ export class UsageAnalyticsStore {
           const hwm = new Map<string, { resetsAtUnix: number | null; maxUsed: number }>();
           for (const s of samples) {
             if (!s || typeof s.at !== 'number' || typeof s.usedPercent !== 'number') continue;
-            const rt: WorkerRuntime = s.limitId === 'gemini' ? 'gemini' : 'codex';
-            if (s.limitId !== 'codex' && s.limitId !== 'gemini') continue;
+            if (s.limitId !== 'codex' && s.limitId !== 'gemini' && s.limitId !== 'claude') continue;
+            const rt: WorkerRuntime = s.limitId === 'gemini' ? 'gemini' : s.limitId === 'claude' ? 'claude' : 'codex';
             const win: '5h' | '7d' = s.windowDurationMins <= 480 ? '5h' : '7d';
             const k = `${rt}:${win}`;
             const prev = hwm.get(k);
@@ -1153,6 +1159,7 @@ export class UsageAnalyticsStore {
     limit?: number;
     codexCycleKey?: string | null;
     geminiCycleKey?: string | null;
+    claudeCycleKey?: string | null;
     nowMs?: number;
     quota: QuotaSnapshot;
     machineActivity: MachineDialogueStatus;
@@ -1199,6 +1206,7 @@ export class UsageAnalyticsStore {
       endMs: number;
       codexHours: StoredRuntimeHour[];
       geminiHours: StoredRuntimeHour[];
+      claudeHours: StoredRuntimeHour[];
       codexAccTokens: number;
       codex: {
         tokens: { input: number; cachedInput: number; output: number; reasoning: number; total: number; turns: number };
@@ -1206,6 +1214,11 @@ export class UsageAnalyticsStore {
         localActiveMinutes: number;
       };
       gemini: {
+        tokens: { input: number; cachedInput: number; output: number; reasoning: number; total: number; turns: number };
+        quota: RuntimeQuotaDrain;
+        localActiveMinutes: number;
+      };
+      claude: {
         tokens: { input: number; cachedInput: number; output: number; reasoning: number; total: number; turns: number };
         quota: RuntimeQuotaDrain;
         localActiveMinutes: number;
@@ -1219,6 +1232,7 @@ export class UsageAnalyticsStore {
         endMs: t + stepMs,
         codexHours: [],
         geminiHours: [],
+        claudeHours: [],
         codexAccTokens: 0,
         codex: {
           tokens: { input: 0, cachedInput: 0, output: 0, reasoning: 0, total: 0, turns: 0 },
@@ -1226,6 +1240,11 @@ export class UsageAnalyticsStore {
           localActiveMinutes: 0,
         },
         gemini: {
+          tokens: { input: 0, cachedInput: 0, output: 0, reasoning: 0, total: 0, turns: 0 },
+          quota: emptyQuotaDrain(),
+          localActiveMinutes: 0,
+        },
+        claude: {
           tokens: { input: 0, cachedInput: 0, output: 0, reasoning: 0, total: 0, turns: 0 },
           quota: emptyQuotaDrain(),
           localActiveMinutes: 0,
@@ -1259,20 +1278,25 @@ export class UsageAnalyticsStore {
     const sortedHours = Array.from(this.hours.values()).sort((a, b) => a.hourStartMs - b.hourStartMs);
     const inRangeCodexHours: StoredRuntimeHour[] = [];
     const inRangeGeminiHours: StoredRuntimeHour[] = [];
+    const inRangeClaudeHours: StoredRuntimeHour[] = [];
     const allCodexHours: StoredRuntimeHour[] = [];
     const allGeminiHours: StoredRuntimeHour[] = [];
+    const allClaudeHours: StoredRuntimeHour[] = [];
 
     for (const h of sortedHours) {
       allCodexHours.push(h.codex);
       allGeminiHours.push(h.gemini);
+      allClaudeHours.push(h.claude);
       if (h.hourStartMs < rangeStartMs || h.hourStartMs >= rangeEndMs) continue;
       inRangeCodexHours.push(h.codex);
       inRangeGeminiHours.push(h.gemini);
+      inRangeClaudeHours.push(h.claude);
       const slotKey = floorFn(h.hourStartMs);
       const slot = slotMap.get(slotKey);
       if (!slot) continue;
       mergeRuntimeIntoSlot(slot.codex, slot.codexHours, h.codex);
       mergeRuntimeIntoSlot(slot.gemini, slot.geminiHours, h.gemini);
+      mergeRuntimeIntoSlot(slot.claude, slot.claudeHours, h.claude);
     }
 
     // Overlay Codex official account daily token history onto Day / Week slots
@@ -1288,6 +1312,7 @@ export class UsageAnalyticsStore {
 
     const totalCodex = { tokens: emptyTokenCounts(), quota: emptyQuotaDrain(), localActiveMinutes: 0 };
     const totalGemini = { tokens: emptyTokenCounts(), quota: emptyQuotaDrain(), localActiveMinutes: 0 };
+    const totalClaude = { tokens: emptyTokenCounts(), quota: emptyQuotaDrain(), localActiveMinutes: 0 };
 
     const addTotals = (
       dst: { tokens: RuntimeTokenCounts; quota: RuntimeQuotaDrain; localActiveMinutes: number },
@@ -1317,10 +1342,13 @@ export class UsageAnalyticsStore {
     for (const slot of slotMap.values()) {
       const cTok = toTokenCounts(slot.codex.tokens);
       const gTok = toTokenCounts(slot.gemini.tokens);
+      const clTok = toTokenCounts(slot.claude.tokens);
       const cEff = computeEfficiencyFromHours(slot.codexHours, '7d');
       const gEff = computeEfficiencyFromHours(slot.geminiHours, '7d');
+      const clEff = computeEfficiencyFromHours(slot.claudeHours, '7d');
       addTotals(totalCodex, cTok, slot.codex.quota, slot.codex.localActiveMinutes);
       addTotals(totalGemini, gTok, slot.gemini.quota, slot.gemini.localActiveMinutes);
+      addTotals(totalClaude, clTok, slot.claude.quota, slot.claude.localActiveMinutes);
       buckets.push({
         startMs: slot.startMs,
         endMs: slot.endMs,
@@ -1341,6 +1369,14 @@ export class UsageAnalyticsStore {
           tokensPerWeeklyPct: gEff.totalPerPct,
           inputPerWeeklyPct: gEff.inputPerPct,
           outputPerWeeklyPct: gEff.outputPerPct,
+        },
+        claude: {
+          tokens: clTok,
+          quota: slot.claude.quota,
+          localActiveMinutes: slot.claude.localActiveMinutes,
+          tokensPerWeeklyPct: clEff.totalPerPct,
+          inputPerWeeklyPct: clEff.inputPerPct,
+          outputPerWeeklyPct: clEff.outputPerPct,
         },
       });
     }
@@ -1565,6 +1601,7 @@ export class UsageAnalyticsStore {
 
     const codexCycles = buildCycles('codex', opts.codexCycleKey);
     const geminiCycles = buildCycles('gemini', opts.geminiCycleKey);
+    const claudeCycles = buildCycles('claude', opts.claudeCycleKey);
 
     const hasOlder = earliestMs !== null && floorFn(earliestMs) < rangeStartMs;
     const hasNewer = rangeEndBucket < floorFn(nowMs);
@@ -1582,6 +1619,7 @@ export class UsageAnalyticsStore {
       totals: {
         codex: totalCodex,
         gemini: totalGemini,
+        claude: totalClaude,
       },
       efficiency: {
         codex: {
@@ -1592,6 +1630,10 @@ export class UsageAnalyticsStore {
           weekly: computeEfficiencyFromHours(inRangeGeminiHours, '7d'),
           fiveHour: computeEfficiencyFromHours(inRangeGeminiHours, '5h'),
         },
+        claude: {
+          weekly: computeEfficiencyFromHours(inRangeClaudeHours, '7d'),
+          fiveHour: computeEfficiencyFromHours(inRangeClaudeHours, '5h'),
+        },
         allTimeCodex: {
           weekly: computeEfficiencyFromHours(allCodexHours, '7d'),
           fiveHour: computeEfficiencyFromHours(allCodexHours, '5h'),
@@ -1600,22 +1642,30 @@ export class UsageAnalyticsStore {
           weekly: computeEfficiencyFromHours(allGeminiHours, '7d'),
           fiveHour: computeEfficiencyFromHours(allGeminiHours, '5h'),
         },
+        allTimeClaude: {
+          weekly: computeEfficiencyFromHours(allClaudeHours, '7d'),
+          fiveHour: computeEfficiencyFromHours(allClaudeHours, '5h'),
+        },
       },
       weeklyCycles: {
         codex: codexCycles.summaries,
         gemini: geminiCycles.summaries,
+        claude: claudeCycles.summaries,
       },
       selectedWeeklyCycle: {
         codex: { summary: codexCycles.chosenSummary, points: codexCycles.points },
         gemini: { summary: geminiCycles.chosenSummary, points: geminiCycles.points },
+        claude: { summary: claudeCycles.chosenSummary, points: claudeCycles.points },
       },
       previousWeeklyCycle: {
         codex: { summary: codexCycles.prevSummary, points: codexCycles.prevPoints },
         gemini: { summary: geminiCycles.prevSummary, points: geminiCycles.prevPoints },
+        claude: { summary: claudeCycles.prevSummary, points: claudeCycles.prevPoints },
       },
       weekEfficiency: {
         codex: codexCycles.weekEfficiency,
         gemini: geminiCycles.weekEfficiency,
+        claude: claudeCycles.weekEfficiency,
       },
       codexAccount: this.codexAccountSummary,
       machineActivity: opts.machineActivity,

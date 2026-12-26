@@ -13,9 +13,11 @@ import {
 import { ResourceLockManager } from './resource-locks.js';
 import { assertNoUnknownKeys } from './schema-strict.js';
 import { AgyCliClient } from './agy-client.js';
+import { ClaudeCliClient } from './claude-client.js';
 import {
   defaultEffortForModel,
   inferRuntimeFromModel,
+  normalizeRuntime,
   workerEnv,
   type RuntimeImageInput,
   type WorkerRuntimeAdapter,
@@ -28,6 +30,7 @@ import {
   type JsonRpcServerRequest,
 } from './codex-client.js';
 import { QuotaTracker, type DialogueActivityCheck } from './quota-tracker.js';
+import { evaluateQuotaPosture } from './quota-policy.js';
 import { UsageAnalyticsStore } from './usage-analytics.js';
 import type {
   ApprovalMode,
@@ -327,7 +330,7 @@ const listTool = z.object({
 const inspectTool = z.object({ artifact_id: textField, include_image: z.boolean().optional() });
 const contractTool = z.object({ ids: z.array(textField).optional() });
 const splitOptions = {
-  model: textField.optional(), effort: textField.optional(), runtime: z.enum(['codex', 'gemini']).optional(),
+  model: textField.optional(), effort: textField.optional(), runtime: z.enum(['codex', 'gemini', 'claude']).optional(),
   workspace: z.enum(['inherit', 'worktree']).optional(),
 };
 const splitTool = z.object({
@@ -351,7 +354,7 @@ const spawnChild = z.object({
   name: textField, brief: textField,
   model: textField.optional(), effort: textField.optional(),
   service_tier: z.enum(['default', 'fast']).optional(),
-  runtime: z.enum(['codex', 'gemini']).optional(),
+  runtime: z.enum(['codex', 'gemini', 'claude']).optional(),
   workspace: z.enum(['inherit', 'worktree']).optional(),
   sandbox: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
   focus: z.string().optional(), role: z.string().optional(), wake_mode: wakeMode,
@@ -514,7 +517,7 @@ function buildDeveloperInstructions(swarm: SwarmMeta, member: WorkerSettings, re
     if (member.tier === 'sub_orchestrator') {
       intro.push(
         `Lead #${member.group}. Delegate with team_spawn_worker. Use team_control and team_worktree on direct children only.`,
-        'Model policy: default to gpt-6.3-astra (effort "xhigh"; "ultra" for deep/thorough tasks) for code, math, research, vision/video/audio, design, motion, and 3D; gemini-4-neon (effort "xhigh") for leads, critique, ideation, and writing; gemini-helium (effort "xhigh") ONLY for trivial non-dev discovery. Never use older Astras (<6.3), Sol, Terra, Luna, Carbon, Hydrogen, or Argon unless explicitly requested by the user. Never enable service_tier "fast" (2x quota) without explicit policy approval.',
+        'Model policy: default to gpt-6.3-astra (effort "xhigh"; "ultra" for deep/thorough tasks) for code, math, research, vision/video/audio, design, motion, and 3D; claude-opus-5-6 (effort "high"), claude-sonnet-5-6 (effort "medium"), or claude-haiku-5-5 (fast chores) via Claude subscription; gemini-4-neon (effort "xhigh") for leads, critique, ideation, and writing; gemini-helium (effort "xhigh") ONLY for trivial non-dev discovery. Never use older Astras (<6.3), Sol, Terra, Luna, Carbon, Hydrogen, or Argon unless explicitly requested by the user. Never enable service_tier "fast" (2x quota) without explicit policy approval.',
         'Use swarm_read, swarm_status and swarm_post with scope team or leads. Report to @coordinator on #leads. Escalate via swarm_ask_coordinator.',
         'After delegating, end your turn cleanly. The harness wakes you on child mentions, errors or when all children finish. Do not poll.',
         team?.mergeStrategy === 'team_branch'
@@ -535,8 +538,9 @@ function buildDeveloperInstructions(swarm: SwarmMeta, member: WorkerSettings, re
     return intro.filter(Boolean).join('\n');
   }
 
+  const runtimeLabel = member.runtime === 'gemini' ? 'Gemini' : member.runtime === 'claude' ? 'Claude' : 'Codex';
   return [
-    `You are ${member.runtime === 'gemini' ? 'Gemini' : 'Codex'} swarm worker "@${params.workerName}" (role: ${params.role}${params.group ? `, group: #${params.group}` : ''}) in swarm "${params.swarmTitle}", coordinated by @coordinator (Gemini in Antigravity).`,
+    `You are ${runtimeLabel} swarm worker "@${params.workerName}" (role: ${params.role}${params.group ? `, group: #${params.group}` : ''}) in swarm "${params.swarmTitle}", coordinated by @coordinator (Gemini in Antigravity).`,
     params.focus ? `Your assigned focus: ${params.focus}` : null,
     wtNote, instructions || null,
     `Workstream groups: ${groupList}.`,
@@ -579,6 +583,7 @@ export class SwarmOrchestrator extends EventEmitter {
   private readonly approving = new Set<string>();
   private shuttingDown = false;
   readonly gemini = new AgyCliClient();
+  readonly claude = new ClaudeCliClient();
   private readonly codexAdapter: CodexRuntimeAdapter;
   private workerBridgeProvider?: WorkerBridgeProvider;
   private threadIndex = new Map<string, { swarmId: string; workerName: string }>();
@@ -592,9 +597,9 @@ export class SwarmOrchestrator extends EventEmitter {
   private lastGeminiQuotaPollAt = 0;
   private lastCodexAccountUsagePollAt = 0;
   private quotaPollInFlight: Promise<QuotaSnapshot> | null = null;
-  private lastSwarmActiveMs: Record<WorkerRuntime, number> = { codex: 0, gemini: 0 };
-  private lastExternalActiveMs: Record<WorkerRuntime, number> = { codex: 0, gemini: 0 };
-  private externalActiveCount: Record<WorkerRuntime, number> = { codex: 0, gemini: 0 };
+  private lastSwarmActiveMs: Record<WorkerRuntime, number> = { codex: 0, gemini: 0, claude: 0 };
+  private lastExternalActiveMs: Record<WorkerRuntime, number> = { codex: 0, gemini: 0, claude: 0 };
+  private externalActiveCount: Record<WorkerRuntime, number> = { codex: 0, gemini: 0, claude: 0 };
   private externalCodexThreads = new Map<string, number>();
   private externalCodexInitialized = false;
   private defaultWorkspaceDir: string;
@@ -605,6 +610,7 @@ export class SwarmOrchestrator extends EventEmitter {
     this.codex = new CodexAppServerClient();
     this.codexAdapter = new CodexRuntimeAdapter(this.codex);
     this.gemini.on('notification', (n: JsonRpcNotification) => this.handleNotification(n));
+    this.claude.on('notification', (n: JsonRpcNotification) => this.handleNotification(n));
     this.quota = new QuotaTracker(opts.dataDir);
     this.usageAnalytics = new UsageAnalyticsStore(opts.dataDir);
     this.usageAnalytics.seedFromExistingDataDir();
@@ -642,6 +648,7 @@ export class SwarmOrchestrator extends EventEmitter {
     };
     this.codex.on('exit', () => onExit('codex'));
     this.gemini.on('exit', () => onExit('gemini'));
+    this.claude.on('exit', () => onExit('claude'));
 
     this.rebuildThreadIndex();
     this.startWatchdog();
@@ -699,15 +706,22 @@ export class SwarmOrchestrator extends EventEmitter {
       }
       const hasActiveCodex = this.countWorkingWorkers('codex') > 0;
       const hasActiveGemini = this.countWorkingWorkers('gemini') > 0;
+      const hasActiveClaude = this.countWorkingWorkers('claude') > 0;
       if (hasActiveCodex) {
         this.noteSwarmRuntimeActivity('codex', now);
       }
       if (hasActiveGemini) {
         this.noteSwarmRuntimeActivity('gemini', now);
       }
-      const anyActive = hasActiveCodex || hasActiveGemini || this.store.listSwarms().some((s) => !s.archived && s.activeCount > 0);
+      if (hasActiveClaude) {
+        this.noteSwarmRuntimeActivity('claude', now);
+      }
+      const anyActive = hasActiveCodex || hasActiveGemini || hasActiveClaude || this.store.listSwarms().some((s) => !s.archived && s.activeCount > 0);
       const interval = anyActive ? 60_000 : 5 * 60_000;
-      if ((this.codex.isConnected() || this.gemini.getBinaryInfo().available) && now - this.lastQuotaPollAt >= interval) {
+      if (
+        (this.codex.isConnected() || this.gemini.getBinaryInfo().available || this.claude.getBinaryInfo().available) &&
+        now - this.lastQuotaPollAt >= interval
+      ) {
         void this.refreshQuota(false).catch(() => {});
       }
     }, 30_000);
@@ -788,6 +802,7 @@ export class SwarmOrchestrator extends EventEmitter {
     return {
       codex: build('codex'),
       gemini: build('gemini'),
+      claude: build('claude'),
       checkedAt: new Date(nowMs).toISOString(),
     };
   }
@@ -882,6 +897,19 @@ export class SwarmOrchestrator extends EventEmitter {
       );
     }
 
+    // 3. Probe local external Claude Code sessions (e.g. T3 Code, standalone CLI) via project JSONL mtimes
+    if (this.claude.getBinaryInfo().available) {
+      const extClaude = this.claude.probeExternalActiveSessions(nowMs);
+      this.externalActiveCount.claude = extClaude.activeCount;
+      if (extClaude.activeCount > 0) {
+        this.lastExternalActiveMs.claude = Math.max(this.lastExternalActiveMs.claude, nowMs);
+        this.quota.noteDialogueActivity('claude', nowMs, {
+          startedAt: extClaude.earliestRecentStart ?? nowMs,
+        });
+        this.usageAnalytics.recordLocalActiveMinute('claude', nowMs);
+      }
+    }
+
     if (tasks.length > 0) await Promise.allSettled(tasks);
   }
 
@@ -891,7 +919,8 @@ export class SwarmOrchestrator extends EventEmitter {
       return this.quota.getSnapshot(now);
     }
     const geminiAvail = this.gemini.getBinaryInfo().available;
-    if (!force && !this.codex.isConnected() && !geminiAvail) {
+    const claudeAvail = this.claude.getBinaryInfo().available;
+    if (!force && !this.codex.isConnected() && !geminiAvail && !claudeAvail) {
       return this.quota.getSnapshot(now);
     }
     if (this.quotaPollInFlight) {
@@ -961,6 +990,7 @@ export class SwarmOrchestrator extends EventEmitter {
     limit?: number;
     codexCycleKey?: string | null;
     geminiCycleKey?: string | null;
+    claudeCycleKey?: string | null;
   }): UsageAnalyticsResponse {
     const nowMs = Date.now();
     return this.usageAnalytics.queryAnalytics({
@@ -970,6 +1000,7 @@ export class SwarmOrchestrator extends EventEmitter {
       limit: opts?.limit,
       codexCycleKey: opts?.codexCycleKey,
       geminiCycleKey: opts?.geminiCycleKey,
+      claudeCycleKey: opts?.claudeCycleKey,
       nowMs,
       quota: this.quota.getSnapshot(nowMs),
       machineActivity: this.getMachineDialogueStatus(nowMs),
@@ -990,7 +1021,7 @@ export class SwarmOrchestrator extends EventEmitter {
     try {
       await Promise.all([
         ...Array.from(this.activeVerifiers.values(), child => this.stopVerifier(child)),
-        this.codex.shutdown(), this.gemini.shutdown(),
+        this.codex.shutdown(), this.gemini.shutdown(), this.claude.shutdown(),
         shutdownWorktreeRunner(),
       ]);
     } finally {
@@ -1053,6 +1084,31 @@ export class SwarmOrchestrator extends EventEmitter {
         });
       }
     }
+    const liveRuntimes = new Set<WorkerRuntime>(
+      Object.values(meta.members)
+        .filter((m) => !m.killed && m.status !== 'killed')
+        .map((m) => normalizeRuntime(m.runtime)),
+    );
+    if (liveRuntimes.size > 0) {
+      const posture = evaluateQuotaPosture(this.quota.getSnapshot(now));
+      for (const rt of liveRuntimes) {
+        const rp = posture.runtimes[rt];
+        if (rp.band === 'CRITICAL_SURVIVAL_MODE') {
+          const shiftHint =
+            posture.healthiestRuntime && posture.healthiestRuntime !== rt
+              ? ` Shift work to ${posture.healthiestRuntime}.`
+              : '';
+          out.push({
+            id: `quota-band:${rt}`,
+            kind: 'quota',
+            severity: 'high',
+            worker: rt,
+            summary: `${rp.guidance}${shiftHint}`,
+            since: new Date(now).toISOString(),
+          });
+        }
+      }
+    }
     const order: Record<SystemAttentionItem['kind'], number> = {
       quota: 0,
       error: 1,
@@ -1083,7 +1139,9 @@ export class SwarmOrchestrator extends EventEmitter {
   }
 
   getRuntimeAdapter(runtime?: WorkerRuntime): WorkerRuntimeAdapter {
-    return runtime === 'gemini' ? this.gemini : this.codexAdapter;
+    if (runtime === 'gemini') return this.gemini;
+    if (runtime === 'claude') return this.claude;
+    return this.codexAdapter;
   }
 
   setWorkerBridgeProvider(provider: WorkerBridgeProvider): void {
@@ -1092,7 +1150,7 @@ export class SwarmOrchestrator extends EventEmitter {
 
   private workerBridge(swarmId: string, member: SwarmMember) {
     const provider = this.workerBridgeProvider;
-    if (member.runtime !== 'gemini' || !provider) return undefined;
+    if ((member.runtime !== 'gemini' && member.runtime !== 'claude') || !provider) return undefined;
     const bridgeScriptPath = resolve(dirname(fileURLToPath(import.meta.url)), 'worker-bridge-mcp.mjs');
     if (!existsSync(bridgeScriptPath)) throw new Error('Missing worker-bridge-mcp.mjs. Rebuild the server bundles.');
     return {
@@ -1102,11 +1160,15 @@ export class SwarmOrchestrator extends EventEmitter {
   }
 
   private runtimeInfo() {
-    return { codex: this.codex.getRuntimeBinaryInfo(), gemini: this.gemini.getBinaryInfo() };
+    return {
+      codex: this.codex.getRuntimeBinaryInfo(),
+      gemini: this.gemini.getBinaryInfo(),
+      claude: this.claude.getBinaryInfo(),
+    };
   }
 
   async listModels(includeHidden = false) {
-    const catalogs = await Promise.all([this.codexAdapter, this.gemini].map(async (adapter) => {
+    const catalogs = await Promise.all([this.codexAdapter, this.gemini, this.claude].map(async (adapter) => {
       try {
         await adapter.ensureStarted();
         return await adapter.listModels(includeHidden);
@@ -1306,7 +1368,9 @@ export class SwarmOrchestrator extends EventEmitter {
     if (tier === 'coordinator') throw new Error('Cannot spawn another coordinator.');
     const parent = opts.parent?.trim().toLowerCase() || 'coordinator';
     const baseName = validateWorkerBaseName(opts.name);
-    const model = opts.model?.trim() || (runtime === 'gemini' ? 'gemini-4-neon' : 'gpt-6.3-astra');
+    const model =
+      opts.model?.trim() ||
+      (runtime === 'gemini' ? 'gemini-4-neon' : runtime === 'claude' ? 'claude-opus-5-6' : 'gpt-6.3-astra');
     const role = opts.role?.trim() || tier;
     const workspaceMode = opts.workspace ?? 'inherit';
     const sandbox = opts.sandbox ?? (tier === 'worker' ? 'workspace-write' : 'read-only');
@@ -2342,7 +2406,7 @@ export class SwarmOrchestrator extends EventEmitter {
       await adapter.compactThread(member.threadId);
     } catch (err) {
       const msg = (err as Error).message || '';
-      if (/not found|not loaded|unknown thread/i.test(msg)) {
+      if (/not found|not loaded|unknown (?:(?:gemini|claude) )?thread/i.test(msg)) {
         assertCurrent();
         await this.resumeWorkerThread(swarm.id, member);
         assertCurrent();
@@ -2354,11 +2418,13 @@ export class SwarmOrchestrator extends EventEmitter {
     assertCurrent();
     member.lastActivityAt = new Date().toISOString();
     this.store.upsertMember(swarm.id, member, { immediate: true });
+    const isSlashCompact = adapter.runtime === 'gemini' || adapter.runtime === 'claude';
+    const rtLabel = adapter.runtime === 'gemini' ? 'Gemini' : adapter.runtime === 'claude' ? 'Claude' : 'Codex';
     this.store.appendWorkerEvent(swarm.id, member.name, {
       id: randomUUID(),
       time: member.lastActivityAt,
       kind: 'system',
-      summary: adapter.runtime === 'gemini' ? 'Context compaction completed (/compact)' : 'Context compaction triggered (thread/compact/start)',
+      summary: isSlashCompact ? 'Context compaction completed (/compact)' : 'Context compaction triggered (thread/compact/start)',
     });
     this.store.appendMessage(
       swarm.id,
@@ -2368,7 +2434,7 @@ export class SwarmOrchestrator extends EventEmitter {
     );
     return {
       compacted: true,
-      note: adapter.runtime === 'gemini' ? `Compacted Gemini context on @${member.name} via /compact.` : `Started context compaction on @${member.name}.`,
+      note: isSlashCompact ? `Compacted ${rtLabel} context on @${member.name} via /compact.` : `Started context compaction on @${member.name}.`,
     };
   }
 
@@ -3483,8 +3549,13 @@ export class SwarmOrchestrator extends EventEmitter {
       codex: this.codex.getBinaryInfo(),
       codexConnected: this.codex.isConnected(),
       geminiConnected: this.gemini.isConnected(),
+      claudeConnected: this.claude.isConnected(),
       runtimes: this.runtimeInfo(),
-      models: [...this.codex.getCachedModels(), ...this.gemini.getCachedModels()].filter((m) => !m.hidden),
+      models: [
+        ...this.codex.getCachedModels(),
+        ...this.gemini.getCachedModels(),
+        ...this.claude.getCachedModels(),
+      ].filter((m) => !m.hidden),
     };
     if (!meta) {
       return {
@@ -3900,7 +3971,7 @@ export class SwarmOrchestrator extends EventEmitter {
 
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
-    const memberRuntime: WorkerRuntime = member.runtime === 'gemini' ? 'gemini' : 'codex';
+    const memberRuntime: WorkerRuntime = normalizeRuntime(member.runtime);
     this.noteSwarmRuntimeActivity(memberRuntime, nowMs);
     member.status = 'working';
     member.error = null;
@@ -3930,7 +4001,7 @@ export class SwarmOrchestrator extends EventEmitter {
       await adapter.ensureStarted();
       if (member.killed) return;
       const res = await adapter.startTurn(turn).catch(async (err: Error) => {
-        if (!/not found|not loaded|unknown (?:gemini )?thread/i.test(err.message)) throw err;
+        if (!/not found|not loaded|unknown (?:(?:gemini|claude) )?thread/i.test(err.message)) throw err;
         await this.resumeWorkerThread(swarmId, member);
         return adapter.startTurn(turn);
       });
@@ -4475,7 +4546,7 @@ export class SwarmOrchestrator extends EventEmitter {
 
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
-    const memberRuntime: WorkerRuntime = member.runtime === 'gemini' ? 'gemini' : 'codex';
+    const memberRuntime: WorkerRuntime = normalizeRuntime(member.runtime);
     member.lastActivityAt = now;
     member.lastEventAt = now;
 

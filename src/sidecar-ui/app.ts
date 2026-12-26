@@ -98,13 +98,22 @@ function isObserverRole(role: string | null | undefined): boolean {
 }
 
 type Swarm = NonNullable<SwarmSnapshot['swarm']>;
-const runtimeOf = (m: { runtime?: WorkerRuntime }) => m.runtime ?? 'codex';
+const runtimeOf = (m: { runtime?: WorkerRuntime }): WorkerRuntime =>
+  m.runtime === 'gemini' ? 'gemini' : m.runtime === 'claude' ? 'claude' : 'codex';
+const runtimeLabelOf = (rt: WorkerRuntime): string =>
+  rt === 'gemini' ? 'Gemini' : rt === 'claude' ? 'Claude' : 'Codex';
+const runtimeIconOf = (rt: WorkerRuntime): string =>
+  rt === 'gemini' ? IC_GEMINI_SVG : rt === 'claude' ? IC_CLAUDE_SVG : IC_CODEX_SVG;
+const runtimeClassOf = (rt: WorkerRuntime): string =>
+  rt === 'gemini' ? 'is-gemini' : rt === 'claude' ? 'is-claude' : 'is-codex';
 const tierOf = (m: { tier?: MemberTier }) => m.tier ?? 'worker';
 const isTaskMember = (m: Pick<SwarmMember, 'tier' | 'role'>) =>
   tierOf(m) !== 'overseer' && !isObserverRole(m.role);
 
 function runtimePill(m: SwarmMember, mixed: boolean): string {
-  if (runtimeOf(m) === 'gemini') return '<span class="pill pill-gemini">Gemini</span>';
+  const rt = runtimeOf(m);
+  if (rt === 'gemini') return '<span class="pill pill-gemini">Gemini</span>';
+  if (rt === 'claude') return '<span class="pill pill-claude">Claude</span>';
   return mixed ? '<span class="pill pill-codex">Codex</span>' : '';
 }
 
@@ -340,10 +349,12 @@ function fmtDrainRate(rate: number | null | undefined, warmingUp?: boolean): str
   return warmingUp ? `~${base}` : base;
 }
 
-function quotaFillColor(w: QuotaWindowTelemetry, runtime: 'codex' | 'gemini' = 'codex'): string {
+function quotaFillColor(w: QuotaWindowTelemetry, runtime: WorkerRuntime = 'codex'): string {
   if (w.usedPercent >= 90 || w.willExceedBeforeReset) return 'var(--err)';
   if (w.usedPercent >= 70) return 'var(--warn)';
-  return runtime === 'gemini' ? 'var(--violet)' : 'var(--ok)';
+  if (runtime === 'gemini') return 'var(--violet)';
+  if (runtime === 'claude') return 'var(--claude)';
+  return 'var(--ok)';
 }
 
 function renderQuota(): void {
@@ -351,8 +362,13 @@ function renderQuota(): void {
   const q = state.snapshot?.quota;
   const codexWindows = q?.primary?.windows ?? [];
   const geminiWindows = q?.gemini?.windows ?? [];
-  if (codexWindows.length === 0 && geminiWindows.length === 0) {
-    if (state.snapshot?.codexConnected || state.snapshot?.runtimes?.gemini?.available) {
+  const claudeWindows = q?.claude?.windows ?? [];
+  if (codexWindows.length === 0 && geminiWindows.length === 0 && claudeWindows.length === 0) {
+    if (
+      state.snapshot?.codexConnected ||
+      state.snapshot?.runtimes?.gemini?.available ||
+      state.snapshot?.runtimes?.claude?.available
+    ) {
       strip.classList.remove('hidden');
       strip.innerHTML = `<span class="muted">Loading quota…</span><button type="button" class="quota-refresh-btn" data-refresh-quota="1" title="Refresh quota" aria-label="Refresh quota">↻</button>`;
     } else {
@@ -366,8 +382,10 @@ function renderQuota(): void {
   const planPill = q?.planType ? `<span class="pill" title="Codex plan">${esc(q.planType)}</span>` : '';
   const fmtPctVal = (n: number, prec?: 'integer' | 'float') =>
     prec === 'float' ? (n >= 10 ? `${n.toFixed(1)}%` : `${n.toFixed(2)}%`) : `${Math.round(n)}%`;
+  const activeProviders =
+    Number(codexWindows.length > 0) + Number(geminiWindows.length > 0) + Number(claudeWindows.length > 0);
 
-  const renderChips = (list: QuotaWindowTelemetry[], rt: 'codex' | 'gemini', prefix: string) =>
+  const renderChips = (list: QuotaWindowTelemetry[], rt: WorkerRuntime, prefix: string) =>
     list
       .map((w) => {
         const col = quotaFillColor(w, rt);
@@ -377,7 +395,12 @@ function renderQuota(): void {
             ? 'quota-rate is-warn'
             : 'quota-rate';
         const resetStr = w.secondsUntilReset !== null ? `↻ ${fmtDurShort(w.secondsUntilReset)}` : '';
-        const effMetric = rt === 'codex' ? q?.efficiency?.codex?.weekly : q?.efficiency?.gemini?.weekly;
+        const effMetric =
+          rt === 'codex'
+            ? q?.efficiency?.codex?.weekly
+            : rt === 'gemini'
+              ? q?.efficiency?.gemini?.weekly
+              : q?.efficiency?.claude?.weekly;
         const tip = [
           `${prefix} ${w.label} · ${fmtPctVal(w.usedPercent, w.precision)} used · ${fmtPctVal(w.remainingPercent, w.precision)} left`,
           `${fmtDrainRate(w.drainRatePerHour, w.warmingUp)} (${w.rateSource === 'window_avg' ? 'window average' : w.rateSource === 'recent' ? 'recent usage' : 'idle'})`,
@@ -393,10 +416,13 @@ function renderQuota(): void {
         ]
           .filter(Boolean)
           .join('\n');
-        const lbl = geminiWindows.length > 0 && codexWindows.length > 0 ? `${rt === 'gemini' ? 'G·' : 'C·'}${w.label}` : w.label;
+        const tagPrefix = rt === 'gemini' ? 'G·' : rt === 'claude' ? 'Cl·' : 'C·';
+        const lbl = activeProviders > 1 ? `${tagPrefix}${w.label}` : w.label;
+        const lblStyle =
+          rt === 'gemini' ? 'color:var(--violet);' : rt === 'claude' ? 'color:var(--claude);' : '';
         return `
         <span class="quota-chip" title="${esc(tip)}">
-          <span class="quota-lbl" style="${rt === 'gemini' ? 'color:var(--violet);' : ''}">${esc(lbl)}</span>
+          <span class="quota-lbl" style="${lblStyle}">${esc(lbl)}</span>
           <span class="quota-bar-track"><span class="quota-bar-fill" style="width:${Math.max(w.usedPercent > 0 ? 4 : 0, Math.min(100, w.usedPercent))}%;background:${col};"></span></span>
           <span class="quota-pct" style="color:${w.usedPercent >= 70 || w.willExceedBeforeReset ? col : 'var(--fg)'};">${esc(fmtPctVal(w.usedPercent, w.precision))}</span>
           <span class="${rateCls}">${esc(fmtDrainRate(w.drainRatePerHour, w.warmingUp))}</span>
@@ -408,7 +434,8 @@ function renderQuota(): void {
 
   const codexHtml = renderChips(codexWindows, 'codex', 'Codex');
   const geminiHtml = renderChips(geminiWindows, 'gemini', 'Gemini');
-  strip.innerHTML = `${planPill}${codexHtml}${geminiHtml}<button type="button" class="quota-refresh-btn" data-refresh-quota="1" title="Refresh quota" aria-label="Refresh quota">↻</button>`;
+  const claudeHtml = renderChips(claudeWindows, 'claude', 'Claude');
+  strip.innerHTML = `${planPill}${codexHtml}${geminiHtml}${claudeHtml}<button type="button" class="quota-refresh-btn" data-refresh-quota="1" title="Refresh quota" aria-label="Refresh quota">↻</button>`;
 }
 
 function dotClass(status: string): string {
@@ -877,6 +904,14 @@ function renderHeader(): void {
     geminiBadge.title = `${gemini.path ?? 'agy'} (${gemini.source})`;
   }
 
+  const claude = snap.runtimes?.claude;
+  const claudeBadge = $('claude-badge');
+  claudeBadge.className = claude?.available ? 'pill pill-claude' : 'pill hidden';
+  if (claude?.available) {
+    claudeBadge.textContent = `claude ${(claude.version ?? '').replace(/^claude\s+/i, '')}`.trim();
+    claudeBadge.title = `${claude.path ?? 'claude'} (${claude.source})`;
+  }
+
   const liveDot = $('live-dot');
   const titleEl = $('swarm-title');
   const metaLine = $('meta-line');
@@ -1204,7 +1239,7 @@ function renderBoard(): void {
         const isCoord = m.agent === 'coordinator';
         const isUser = m.agent === 'user';
         const isLead = senderMember ? tierOf(senderMember) === 'sub_orchestrator' : false;
-        const isGemini = isCoord || (senderMember ? runtimeOf(senderMember) === 'gemini' : false);
+        const senderRt: WorkerRuntime = isCoord ? 'gemini' : senderMember ? runtimeOf(senderMember) : 'codex';
 
         const railColor = isCoord
           ? 'var(--gold)'
@@ -1218,9 +1253,11 @@ function renderBoard(): void {
                   ? channelColor(swarm, m.channel)
                   : senderGroup
                     ? groupColorOf(groups, senderGroup)
-                    : isGemini
+                    : senderRt === 'gemini'
                       ? 'var(--violet)'
-                      : 'var(--accent)';
+                      : senderRt === 'claude'
+                        ? 'var(--claude)'
+                        : 'var(--accent)';
 
         const rowCls = [
           'msg-row',
@@ -1265,7 +1302,7 @@ function renderBoard(): void {
           ? `<span class="msg-avatar is-coord" title="Swarm coordinator">${IC_GEMINI_SVG}</span>`
           : isUser
             ? `<span class="msg-avatar is-user">U</span>`
-            : `<span class="msg-avatar ${isLead ? 'is-lead' : isGemini ? 'is-gemini' : 'is-codex'}">${isGemini ? IC_GEMINI_SVG : IC_CODEX_SVG}</span>`;
+            : `<span class="msg-avatar ${isLead ? 'is-lead' : runtimeClassOf(senderRt)}">${runtimeIconOf(senderRt)}</span>`;
 
         const senderEl =
           senderMember && !isCoord && !isUser
@@ -1344,7 +1381,7 @@ function renderMemberCardHtml(
 ): string {
   const gate = m.gateStatus ?? (m.completionGate ? 'pending' : null);
   const isWorking = m.status === 'working' || m.status === 'starting';
-  const isGem = runtimeOf(m) === 'gemini';
+  const rt = runtimeOf(m);
   const ctxUsed = m.tokenUsage?.contextUsed ?? m.tokenUsage?.total ?? 0;
   const ctxMax = m.tokenUsage?.contextMax ?? null;
   const ctxPct = ctxMax && ctxMax > 0 ? Math.min(100, Math.round((ctxUsed / ctxMax) * 100)) : null;
@@ -1415,8 +1452,8 @@ function renderMemberCardHtml(
           <button type="button" class="mc-name" data-inspect-worker="${esc(m.name)}" title="Inspect @${esc(m.name)}">@${esc(m.name)}</button>
           ${tierPill(m)}${pausedPill(m)}
         </div>
-        <span class="mc-model ${isGem ? 'is-gemini' : 'is-codex'}" title="${esc(`${isGem ? 'Gemini' : 'Codex'} · ${m.model} (${m.effort}${m.serviceTier === 'fast' ? ', fast' : ''})`)}">
-          ${isGem ? IC_GEMINI_SVG : IC_CODEX_SVG}
+        <span class="mc-model ${runtimeClassOf(rt)}" title="${esc(`${runtimeLabelOf(rt)} · ${m.model} (${m.effort}${m.serviceTier === 'fast' ? ', fast' : ''})`)}">
+          ${runtimeIconOf(rt)}
           <span>${esc(m.model)} · ${esc(m.effort)}${m.serviceTier === 'fast' ? ' · fast' : ''}</span>
         </span>
       </div>
@@ -1692,6 +1729,8 @@ const IC_CODEX_SVG =
   '<svg class="ic-rt-svg" viewBox="0 0 16 16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2"><circle cx="8" cy="4.4" r="2.2"/><circle cx="11.1" cy="6.2" r="2.2"/><circle cx="11.1" cy="9.8" r="2.2"/><circle cx="8" cy="11.6" r="2.2"/><circle cx="4.9" cy="9.8" r="2.2"/><circle cx="4.9" cy="6.2" r="2.2"/></g></svg>';
 const IC_GEMINI_SVG =
   '<svg class="ic-rt-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5C8.5 5.4 10.6 7.5 14.5 8c-3.9.5-6 2.6-6.5 6.5C7.5 10.6 5.4 8.5 1.5 8c3.9-.5 6-2.6 6.5-6.5z" fill="currentColor"/></svg>';
+const IC_CLAUDE_SVG =
+  '<svg class="ic-rt-svg" viewBox="0 0 16 16" aria-hidden="true"><g stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 1.8v3.6M8 10.6v3.6M1.8 8h3.6M10.6 8h3.6M3.6 3.6l2.5 2.5M9.9 9.9l2.5 2.5M12.4 3.6l-2.5 2.5M6.1 9.9l-2.5 2.5"/></g></svg>';
 
 function resetInspectorViewState(): void {
   state.workerDetailAbort?.abort();
@@ -1954,12 +1993,12 @@ function renderInspectorEntry(entry: TimelineEntry, m: SwarmMember, groups: Swar
     }
 
     case 'message': {
-      const isGemini = runtimeOf(m) === 'gemini';
+      const rt = runtimeOf(m);
       return `
         <article class="ic-message">
           <div class="ic-msg-head">
             <span class="ic-msg-author">
-              <span class="ic-author-icon ${isGemini ? 'is-gemini' : 'is-codex'}">${isGemini ? IC_GEMINI_SVG : IC_CODEX_SVG}</span>
+              <span class="ic-author-icon ${runtimeClassOf(rt)}">${runtimeIconOf(rt)}</span>
               <strong>@${esc(m.name)}</strong>
               <span class="ic-role-tag">reply</span>
             </span>
@@ -2112,11 +2151,11 @@ function renderInspector(): void {
   picker.innerHTML = swarm.members
     .map((mem) => {
       const grpCol = mem.group ? groupColorOf(groups, mem.group) : '';
-      const isGem = runtimeOf(mem) === 'gemini';
+      const rt = runtimeOf(mem);
       return `
       <button type="button" class="picker-pill${mem.name === state.selectedWorker ? ' active' : ''}${mem.killed ? ' is-killed' : ''}" data-pick-worker="${esc(mem.name)}">
         <span class="status-dot ${dotClass(mem.status)}"></span>
-        <span class="picker-rt ${isGem ? 'is-gemini' : 'is-codex'}">${isGem ? IC_GEMINI_SVG : IC_CODEX_SVG}</span>
+        <span class="picker-rt ${runtimeClassOf(rt)}">${runtimeIconOf(rt)}</span>
         <span>@${esc(mem.name)}</span>
         ${mem.group ? `<span class="picker-grp" style="color:${esc(grpCol)};">#${esc(mem.group)}</span>` : ''}
       </button>
@@ -2232,12 +2271,12 @@ function renderInspector(): void {
     const headerEl = document.getElementById('inspector-header');
     if (headerEl) {
       const grpCol = m.group ? groupColorOf(groups, m.group) : '';
-      const isGem = runtimeOf(m) === 'gemini';
+      const rt = runtimeOf(m);
       headerEl.innerHTML = `
         <div class="member-top">
           <div class="member-id">
             <span class="status-dot ${dotClass(m.status)}"></span>
-            <span class="ic-author-icon ${isGem ? 'is-gemini' : 'is-codex'}">${isGem ? IC_GEMINI_SVG : IC_CODEX_SVG}</span>
+            <span class="ic-author-icon ${runtimeClassOf(rt)}">${runtimeIconOf(rt)}</span>
             <strong>@${esc(m.name)}</strong>
             ${tierPill(m)}${pausedPill(m)}${runtimePill(m, true)}
             ${m.parent ? `<span class="muted text-sm">→ @${esc(m.parent)}</span>` : ''}
@@ -2390,12 +2429,12 @@ function renderInspector(): void {
   const wasNearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
 
   if (state.inspectorSubtab === 'timeline') {
-    const isGem = runtimeOf(m) === 'gemini';
+    const rt = runtimeOf(m);
     const liveHtml = detail.liveDraft
       ? `<article class="ic-message is-live">
           <div class="ic-msg-head">
             <span class="ic-msg-author">
-              <span class="ic-author-icon ${isGem ? 'is-gemini' : 'is-codex'}">${isGem ? IC_GEMINI_SVG : IC_CODEX_SVG}</span>
+              <span class="ic-author-icon ${runtimeClassOf(rt)}">${runtimeIconOf(rt)}</span>
               <strong>@${esc(m.name)}</strong>
               <span class="pill pill-ok">streaming</span>
             </span>
@@ -2695,9 +2734,11 @@ function renderGraphTooltip(hover: NeuralHoverState | null): void {
       const rtBadge =
         node.runtime === 'gemini'
           ? '<span class="pill pill-gemini">Gemini</span>'
-          : graphCtx.input.mixedRuntime
-            ? '<span class="pill pill-codex">Codex</span>'
-            : '';
+          : node.runtime === 'claude'
+            ? '<span class="pill pill-claude">Claude</span>'
+            : graphCtx.input.mixedRuntime
+              ? '<span class="pill pill-codex">Codex</span>'
+              : '';
       html = `
         <div class="ng-tip-head">
           <span class="status-dot ${dotClass(node.status)}"></span>
@@ -2956,7 +2997,7 @@ function renderGraphTimelineEntry(
     }
 
     case 'message': {
-      const isGem = node.runtime === 'gemini';
+      const rt = node.runtime;
       const isLong = entry.text.length > 520 || entry.text.split('\n').length > 8;
       const toggleKey = `ng-msg:${scope}:${entry.id}`;
       const expanded = !isLong || state.graphDetailExpanded.has(toggleKey);
@@ -2964,7 +3005,7 @@ function renderGraphTimelineEntry(
         <article class="ng-chat-msg">
           <div class="ng-chat-bubble-head">
             <span class="ng-chat-bubble-who">
-              <span class="ic-author-icon ${isGem ? 'is-gemini' : 'is-codex'}">${isGem ? IC_GEMINI_SVG : IC_CODEX_SVG}</span>
+              <span class="ic-author-icon ${runtimeClassOf(rt)}">${runtimeIconOf(rt)}</span>
               <strong>@${esc(node.name)}</strong>
               <span class="ic-role-tag">reply</span>
             </span>
@@ -3311,7 +3352,7 @@ function renderGraphDetail(
       // Non-coordinator Worker / Lead / Overseer actor node
       const m = ctx.rosterById.get(node.id);
       const isWorking = node.status === 'working' || node.status === 'starting';
-      const isGem = node.runtime === 'gemini';
+      const rt = node.runtime;
       const st = m
         ? memberStatusLabel(m)
         : {
@@ -3370,7 +3411,7 @@ function renderGraphDetail(
         <div class="ng-detail-head">
           <div class="ng-detail-title">
             <span class="status-dot ${dotClass(node.status)}"></span>
-            <span class="ic-author-icon ${isGem ? 'is-gemini' : 'is-codex'}">${isGem ? IC_GEMINI_SVG : IC_CODEX_SVG}</span>
+            <span class="ic-author-icon ${runtimeClassOf(rt)}">${runtimeIconOf(rt)}</span>
             <strong>@${esc(node.name)}</strong>
             ${m ? tierPill(m) : ''}
             ${m ? runtimePill(m, mixed) : ''}
@@ -3439,7 +3480,7 @@ function renderGraphDetail(
           ? `<article class="ng-chat-msg is-live">
               <div class="ng-chat-bubble-head">
                 <span class="ng-chat-bubble-who">
-                  <span class="ic-author-icon ${isGem ? 'is-gemini' : 'is-codex'}">${isGem ? IC_GEMINI_SVG : IC_CODEX_SVG}</span>
+                  <span class="ic-author-icon ${runtimeClassOf(rt)}">${runtimeIconOf(rt)}</span>
                   <strong>@${esc(node.name)}</strong>
                   <span class="pill pill-ok" style="padding:0 5px;font-size:9.8px;">streaming</span>
                 </span>
@@ -4369,7 +4410,12 @@ function renderGraph(): void {
       title: `@${m.name} task`,
       subtitle: focusText || m.role,
       teamId: '',
-      color: runtimeOf(m) === 'gemini' ? 'var(--violet)' : 'var(--accent)',
+      color:
+        runtimeOf(m) === 'gemini'
+          ? 'var(--violet)'
+          : runtimeOf(m) === 'claude'
+            ? 'var(--claude)'
+            : 'var(--accent)',
       status: st,
       collapsed: state.collapsedTasks.has(soloTaskId),
       connectedNodeIds: [m.name],

@@ -752,13 +752,16 @@ export class BoardStore {
     );
     const livePreviews = previewMembers.filter((m) => !m.killed);
     const aliveMembers = livePreviews.filter((m) => !isOverseerOrObserver(m));
-    const runtimeCounts = { codex: 0, gemini: 0 };
-    for (const m of livePreviews) runtimeCounts[m.runtime ?? 'codex']++;
-    const tokenTotals = { codex: 0, gemini: 0, total: 0 };
+    const runtimeCounts = { codex: 0, gemini: 0, claude: 0 };
+    for (const m of livePreviews) {
+      const rt = m.runtime === 'gemini' ? 'gemini' : m.runtime === 'claude' ? 'claude' : 'codex';
+      runtimeCounts[rt]++;
+    }
+    const tokenTotals = { codex: 0, gemini: 0, claude: 0, total: 0 };
     for (const m of allMembers) {
       const tok = m.tokenUsage?.total ?? 0;
       if (tok > 0) {
-        const rt = m.runtime === 'gemini' ? 'gemini' : 'codex';
+        const rt = m.runtime === 'gemini' ? 'gemini' : m.runtime === 'claude' ? 'claude' : 'codex';
         tokenTotals[rt] += tok;
         tokenTotals.total += tok;
       }

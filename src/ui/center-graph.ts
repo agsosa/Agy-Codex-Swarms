@@ -35,14 +35,21 @@ function isObserver(role?: string | null, tier?: string | null): boolean {
   return OBSERVER_ROLE_RE.test((role || '').trim());
 }
 
+function normalizeRt(rt?: WorkerRuntime): WorkerRuntime {
+  return rt === 'gemini' ? 'gemini' : rt === 'claude' ? 'claude' : 'codex';
+}
+
 function teamRuntimeMix(runtimes: WorkerRuntime[]): TeamRuntimeMix {
   let hasCodex = false;
   let hasGemini = false;
+  let hasClaude = false;
   for (const rt of runtimes) {
     if (rt === 'gemini') hasGemini = true;
+    else if (rt === 'claude') hasClaude = true;
     else hasCodex = true;
   }
-  if (hasCodex && hasGemini) return 'mixed';
+  if (Number(hasCodex) + Number(hasGemini) + Number(hasClaude) > 1) return 'mixed';
+  if (hasClaude) return 'claude';
   return hasGemini ? 'gemini' : 'codex';
 }
 
@@ -105,6 +112,7 @@ export function buildFleetMapNeuralInput(opts: {
 
   let anyCodex = false;
   let anyGemini = false;
+  let anyClaude = false;
 
   // Root Fleet Hub node (renders in golden-orange coordinator style!)
   nodes.push({
@@ -154,9 +162,10 @@ export function buildFleetMapNeuralInput(opts: {
     ];
     const pastCount = effectiveShowKilled ? 0 : killed.length;
     const allForMix = [...alive, ...killed];
-    const runtimes = allForMix.map((w) => (w.runtime === 'gemini' ? 'gemini' : 'codex') as WorkerRuntime);
+    const runtimes = allForMix.map((w) => normalizeRt(w.runtime));
     for (const r of runtimes) {
       if (r === 'gemini') anyGemini = true;
+      else if (r === 'claude') anyClaude = true;
       else anyCodex = true;
     }
     const rMix = runtimes.length > 0 ? teamRuntimeMix(runtimes) : 'codex';
@@ -190,7 +199,7 @@ export function buildFleetMapNeuralInput(opts: {
         name: s.title,
         kind: 'cluster',
         tier: 'sub_orchestrator',
-        runtime: rMix === 'gemini' ? 'gemini' : 'codex',
+        runtime: rMix === 'gemini' ? 'gemini' : rMix === 'claude' ? 'claude' : 'codex',
         parent: 'coordinator',
         teamId: s.id,
         teamColor: color,
@@ -343,7 +352,7 @@ export function buildFleetMapNeuralInput(opts: {
           name: w.name,
           kind: 'actor',
           tier: w.tier ?? 'worker',
-          runtime: w.runtime === 'gemini' ? 'gemini' : 'codex',
+          runtime: normalizeRt(w.runtime),
           parent: parentId,
           teamId: s.id,
           teamColor: color,
@@ -466,7 +475,7 @@ export function buildSummarySwarmNeuralInput(opts: {
     if (members.length === 0 && pastCount === 0) continue;
     const collapsed = collapsedTeams.has(g.id);
     const mixSrc = members.length > 0 ? members : killed.filter((w) => w.group === g.id);
-    const rMix = teamRuntimeMix(mixSrc.map((w) => (w.runtime === 'gemini' ? 'gemini' : 'codex')));
+    const rMix = teamRuntimeMix(mixSrc.map((w) => normalizeRt(w.runtime)));
     const lead = members.find((m) => m.name === g.lead || m.tier === 'sub_orchestrator');
     const spec: NeuralTeamSpec = {
       id: g.id,
@@ -582,7 +591,7 @@ export function buildSummarySwarmNeuralInput(opts: {
       name: tm.id,
       kind: 'cluster',
       tier: 'sub_orchestrator',
-      runtime: tm.runtimeMix === 'gemini' ? 'gemini' : 'codex',
+      runtime: tm.runtimeMix === 'gemini' ? 'gemini' : tm.runtimeMix === 'claude' ? 'claude' : 'codex',
       parent: 'coordinator',
       teamId: tm.id,
       teamColor: tm.color,
@@ -640,7 +649,7 @@ export function buildSummarySwarmNeuralInput(opts: {
       name: w.name,
       kind: 'actor',
       tier: w.tier ?? 'worker',
-      runtime: w.runtime === 'gemini' ? 'gemini' : 'codex',
+      runtime: normalizeRt(w.runtime),
       parent: parentId,
       teamId: tid,
       teamColor: tm?.color ?? (w.tier === 'overseer' ? 'var(--violet)' : 'var(--fg-3)'),
@@ -995,7 +1004,7 @@ export function buildDrawerSwarmNeuralInput(opts: {
       name: tm.id,
       kind: 'cluster',
       tier: 'sub_orchestrator',
-      runtime: tm.runtimeMix === 'gemini' ? 'gemini' : 'codex',
+      runtime: tm.runtimeMix === 'gemini' ? 'gemini' : tm.runtimeMix === 'claude' ? 'claude' : 'codex',
       parent: 'coordinator',
       teamId: tm.id,
       teamColor: tm.color,
@@ -1121,7 +1130,7 @@ export function buildDrawerSwarmNeuralInput(opts: {
       title: `@${m.name} task`,
       subtitle: (m.focus || m.role).trim(),
       teamId: '',
-      color: m.runtime === 'gemini' ? 'var(--violet)' : 'var(--accent)',
+      color: m.runtime === 'gemini' ? 'var(--violet)' : m.runtime === 'claude' ? 'var(--claude)' : 'var(--accent)',
       status: m.status === 'needs_approval' ? 'approval' : m.status === 'working' || m.status === 'starting' ? 'working' : m.status === 'errored' ? 'error' : m.killed ? 'done' : 'standby',
       collapsed: collapsedTasks.has(soloId),
       connectedNodeIds: [m.name],

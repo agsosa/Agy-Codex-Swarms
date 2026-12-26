@@ -56,7 +56,7 @@ function camelKeys(value: unknown): Record<string, unknown> {
 }
 const attachments = z.array(z.preprocess(camelKeys, attachment)).optional();
 const overseerMode = z.enum(['read_only', 'advisory', 'active']);
-const runtime = z.enum(['codex', 'gemini']);
+const runtime = z.enum(['codex', 'gemini', 'claude']);
 const mergeStrategy = z.enum(['team_branch', 'top_level']);
 const hierarchy = z.object({
   maxDepth: z.number().int().positive(),
@@ -480,6 +480,7 @@ export class ControlIpcServer {
           limit: limitRaw ? Number(limitRaw) : undefined,
           codexCycleKey: url.searchParams.get('codexCycleKey') || null,
           geminiCycleKey: url.searchParams.get('geminiCycleKey') || null,
+          claudeCycleKey: url.searchParams.get('claudeCycleKey') || null,
         });
         sendJson(res, 200, data);
         return;

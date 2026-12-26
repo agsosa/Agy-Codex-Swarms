@@ -10,7 +10,7 @@ export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
 export type ApprovalMode = 'auto_review' | 'never' | 'escalate';
 export type WorkspaceMode = 'inherit' | 'worktree';
 export type WakeMode = 'mentions' | 'any' | 'none';
-export type WorkerRuntime = 'codex' | 'gemini';
+export type WorkerRuntime = 'codex' | 'gemini' | 'claude';
 export type MemberTier = 'coordinator' | 'sub_orchestrator' | 'worker' | 'overseer';
 export type OverseerMode = 'read_only' | 'advisory' | 'active';
 export type MergeStrategy = 'team_branch' | 'top_level';
@@ -278,6 +278,7 @@ export interface RuntimeDialogueState {
 export interface MachineDialogueStatus {
   codex: RuntimeDialogueState;
   gemini: RuntimeDialogueState;
+  claude?: RuntimeDialogueState;
   checkedAt: string;
 }
 
@@ -348,6 +349,14 @@ export interface UsageSeriesBucket {
     inputPerWeeklyPct: number | null;
     outputPerWeeklyPct: number | null;
   };
+  claude?: {
+    tokens: RuntimeTokenCounts;
+    quota: RuntimeQuotaDrain;
+    localActiveMinutes: number;
+    tokensPerWeeklyPct: number | null;
+    inputPerWeeklyPct: number | null;
+    outputPerWeeklyPct: number | null;
+  };
 }
 
 export interface WeeklyAttributionPoint {
@@ -404,30 +413,37 @@ export interface UsageAnalyticsResponse {
   totals: {
     codex: { tokens: RuntimeTokenCounts; quota: RuntimeQuotaDrain; localActiveMinutes: number };
     gemini: { tokens: RuntimeTokenCounts; quota: RuntimeQuotaDrain; localActiveMinutes: number };
+    claude?: { tokens: RuntimeTokenCounts; quota: RuntimeQuotaDrain; localActiveMinutes: number };
   };
   efficiency: {
     codex: TokensPerPercentSummary;
     gemini: TokensPerPercentSummary;
+    claude?: TokensPerPercentSummary;
     allTimeCodex: TokensPerPercentSummary;
     allTimeGemini: TokensPerPercentSummary;
+    allTimeClaude?: TokensPerPercentSummary;
   };
   weeklyCycles: {
     codex: WeeklyLocalCycleSummary[];
     gemini: WeeklyLocalCycleSummary[];
+    claude?: WeeklyLocalCycleSummary[];
   };
   selectedWeeklyCycle: {
     codex: { summary: WeeklyLocalCycleSummary | null; points: WeeklyAttributionPoint[] };
     gemini: { summary: WeeklyLocalCycleSummary | null; points: WeeklyAttributionPoint[] };
+    claude?: { summary: WeeklyLocalCycleSummary | null; points: WeeklyAttributionPoint[] };
   };
   /** Immediately preceding weekly cycle for ghost pace comparison ("Last week"). */
   previousWeeklyCycle?: {
     codex: { summary: WeeklyLocalCycleSummary | null; points: WeeklyAttributionPoint[] };
     gemini: { summary: WeeklyLocalCycleSummary | null; points: WeeklyAttributionPoint[] };
+    claude?: { summary: WeeklyLocalCycleSummary | null; points: WeeklyAttributionPoint[] };
   };
   /** Current vs previous weekly cycle tokens-per-1% efficiency for side-by-side comparison. */
   weekEfficiency?: {
     codex: { current: TokensPerPercentMetric; previous: TokensPerPercentMetric };
     gemini: { current: TokensPerPercentMetric; previous: TokensPerPercentMetric };
+    claude?: { current: TokensPerPercentMetric; previous: TokensPerPercentMetric };
   };
   codexAccount: CodexAccountUsageSummary | null;
   machineActivity: MachineDialogueStatus;
@@ -446,12 +462,18 @@ export interface QuotaSnapshot {
   geminiAvailable?: boolean;
   geminiUpdatedAt?: string | null;
   geminiError?: string | null;
+  /** Live Claude Code quota bucket captured from `rate_limit_event` stream notifications. */
+  claude?: QuotaBucketTelemetry | null;
+  claudeAvailable?: boolean;
+  claudeUpdatedAt?: string | null;
+  claudeError?: string | null;
   /** Optional 3P models quota bucket from Antigravity (`agy usage --json`). */
   thirdParty?: QuotaBucketTelemetry | null;
   machineActivity?: MachineDialogueStatus;
   efficiency?: {
     codex: TokensPerPercentSummary | null;
     gemini: TokensPerPercentSummary | null;
+    claude?: TokensPerPercentSummary | null;
   };
   updatedAt: string;
   error?: string | null;
@@ -632,8 +654,8 @@ export interface SwarmSummaryItem {
   hierarchical?: boolean;
   leadCount?: number;
   overseerCount?: number;
-  runtimeCounts?: { codex: number; gemini: number };
-  tokenTotals?: { codex: number; gemini: number; total: number };
+  runtimeCounts?: { codex: number; gemini: number; claude?: number };
+  tokenTotals?: { codex: number; gemini: number; claude?: number; total: number };
   groups: SwarmGroup[];
   edges: MentionEdge[];
   workerPreviews: WorkerPreview[];
@@ -687,7 +709,8 @@ export interface SwarmSnapshot {
   codex: CodexBinaryInfo | null;
   codexConnected: boolean;
   geminiConnected?: boolean;
-  runtimes?: { codex: RuntimeBinaryInfo; gemini: RuntimeBinaryInfo };
+  claudeConnected?: boolean;
+  runtimes?: { codex: RuntimeBinaryInfo; gemini: RuntimeBinaryInfo; claude?: RuntimeBinaryInfo };
   models: CodexModelInfo[];
   storageStats?: StorageStats;
   quota?: QuotaSnapshot | null;

@@ -1,6 +1,6 @@
 import type { GateStatus, MemberTier, ResourceLockInfo, WorkerRuntime, WorkerStatus } from '../server/types.js';
 
-export type TeamRuntimeMix = 'codex' | 'gemini' | 'mixed';
+export type TeamRuntimeMix = 'codex' | 'gemini' | 'claude' | 'mixed';
 
 export interface NeuralTeamSpec {
   id: string;
@@ -241,6 +241,7 @@ interface ResolvedTheme {
   warn: string;
   err: string;
   violet: string;
+  claude: string;
   gold: string;
   groupPurple: string;
   font: string;
@@ -404,11 +405,14 @@ export function rectsOverlap(a: Rect2D, b: Rect2D): boolean {
 export function teamRuntimeMix(runtimes: Iterable<WorkerRuntime>): TeamRuntimeMix {
   let hasCodex = false;
   let hasGemini = false;
+  let hasClaude = false;
   for (const rt of runtimes) {
     if (rt === 'gemini') hasGemini = true;
+    else if (rt === 'claude') hasClaude = true;
     else hasCodex = true;
-    if (hasCodex && hasGemini) return 'mixed';
+    if (Number(hasCodex) + Number(hasGemini) + Number(hasClaude) > 1) return 'mixed';
   }
+  if (hasClaude) return 'claude';
   return hasGemini ? 'gemini' : 'codex';
 }
 
@@ -4373,21 +4377,28 @@ export class NeuralForceGraph {
         ctx.fillText('+', b.x, b.y + 0.5);
       } else {
         const isGemini = s.tier === 'coordinator' || s.runtime === 'gemini';
-        const logoR = b.r * (isGemini ? 0.58 : 0.63);
+        const isClaude = !isGemini && s.runtime === 'claude';
+        const logoR = b.r * (isGemini ? 0.58 : isClaude ? 0.62 : 0.63);
         const logoColor =
           s.killed && !isFocusedOrSpot
             ? isGoldenNode
               ? 'rgba(255, 245, 220, 0.86)'
               : isGemini
                 ? this.rgba(C.violet, 0.82)
-                : C.fg2
+                : isClaude
+                  ? this.rgba(C.claude, 0.82)
+                  : C.fg2
             : isGoldenNode
               ? '#fffdf7'
               : isGemini
                 ? C.violet
-                : C.fg;
+                : isClaude
+                  ? C.claude
+                  : C.fg;
         if (isGemini) {
           this.drawGeminiLogo(ctx, b.x, b.y, logoR, logoColor);
+        } else if (isClaude) {
+          this.drawClaudeLogo(ctx, b.x, b.y, logoR, logoColor);
         } else {
           this.drawCodexLogo(ctx, b.x, b.y, logoR, logoColor);
         }
@@ -5374,6 +5385,7 @@ export class NeuralForceGraph {
       warn: pick('--warn', '#f59e0b'),
       err: pick('--err', '#f87171'),
       violet: pick('--violet', '#bf9bff'),
+      claude: pick('--claude', '#e08256'),
       gold: pick('--gold', '#f6b94c'),
       groupPurple: '#c084fc',
       font: pick('--font', 'system-ui, -apple-system, sans-serif'),
@@ -5453,6 +5465,10 @@ export class NeuralForceGraph {
       this.drawGeminiLogo(ctx, x, y, geminiR, C.violet);
       return;
     }
+    if (mix === 'claude') {
+      this.drawClaudeLogo(ctx, x, y, codexR, C.claude);
+      return;
+    }
 
     // Mixed team: full-size Codex & Gemini logos cleanly split along the '/' diagonal!
     const extent = Math.max(codexR, geminiR) * 1.45;
@@ -5491,6 +5507,25 @@ export class NeuralForceGraph {
     ctx.moveTo(x - slash, y + slash);
     ctx.lineTo(x + slash, y - slash);
     ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawClaudeLogo(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, color: string): void {
+    // 8-ray Anthropic Claude sunburst emblem
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = Math.max(1.2, r * 0.22);
+    ctx.lineCap = 'round';
+    for (let i = 0; i < 8; i++) {
+      const ang = (i * Math.PI) / 4;
+      const inner = r * 0.22;
+      const outer = i % 2 === 0 ? r * 0.96 : r * 0.78;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(ang) * inner, Math.sin(ang) * inner);
+      ctx.lineTo(Math.cos(ang) * outer, Math.sin(ang) * outer);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 

@@ -11,10 +11,10 @@ import type {
 
 export type UsageChartMode = 'total' | 'io';
 export type UsageQuotaWindow = '7d' | '5h';
-export type LocalGraphRuntime = 'codex' | 'gemini' | 'both';
+export type LocalGraphRuntime = 'codex' | 'gemini' | 'claude' | 'both' | 'all';
 export type EfficiencyScope = 'range' | 'all_time';
 export type UsagePaceRange = '24h' | '7d' | '8w';
-export type UsageDeepScope = 'all' | 'codex' | 'gemini';
+export type UsageDeepScope = 'all' | 'codex' | 'gemini' | 'claude';
 
 export interface UsageViewState {
   paceRange: UsagePaceRange;
@@ -27,12 +27,14 @@ export interface UsageViewState {
   endMs: number | null;
   showCodex: boolean;
   showGemini: boolean;
+  showClaude: boolean;
   chartMode: UsageChartMode;
   quotaWindow: UsageQuotaWindow;
   efficiencyScope: EfficiencyScope;
   localRuntime: LocalGraphRuntime;
   codexCycleKey: string | null;
   geminiCycleKey: string | null;
+  claudeCycleKey: string | null;
   loading: boolean;
   error: string | null;
   data: UsageAnalyticsResponse | null;
@@ -50,12 +52,14 @@ export function createInitialUsageState(): UsageViewState {
     endMs: null,
     showCodex: true,
     showGemini: true,
+    showClaude: true,
     chartMode: 'total',
     quotaWindow: '7d',
     efficiencyScope: 'range',
     localRuntime: 'codex',
     codexCycleKey: null,
     geminiCycleKey: null,
+    claudeCycleKey: null,
     loading: false,
     error: null,
     data: null,
@@ -67,6 +71,9 @@ export const CODEX_ICON_SVG =
 
 export const GEMINI_ICON_SVG =
   '<svg class="rt-ic" viewBox="-10 -10 20 20" fill="currentColor" aria-hidden="true"><path d="M0-9C1.2-1.2 1.2-1.2 9 0 1.2 1.2 1.2 1.2 0 9-1.2 1.2-1.2 1.2-9 0-1.2-1.2-1.2-1.2 0-9Z"/></svg>';
+
+export const CLAUDE_ICON_SVG =
+  '<svg class="rt-ic" viewBox="-10 -10 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M0-8.5V-2.5M0 2.5V8.5M-8.5 0H-2.5M2.5 0H8.5M-5.8-5.8L-1.8-1.8M1.8 1.8L5.8 5.8M5.8-5.8L1.8-1.8M-1.8 1.8L-5.8 5.8"/></svg>';
 
 const MONITOR_SVG =
   '<svg class="uc-ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3.5" width="20" height="14" rx="2.4"/><path d="M12 17.5V21m-4 0h8"/></svg>';
@@ -92,13 +99,17 @@ const CHECK_SVG =
 const CHEV_SVG =
   '<svg class="uc-ic uc-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 
-type Runtime = 'codex' | 'gemini';
-const PROVIDERS: Runtime[] = ['codex', 'gemini'];
+type Runtime = 'codex' | 'gemini' | 'claude';
+const PROVIDERS: Runtime[] = ['codex', 'gemini', 'claude'];
 const HOUR_MS = 3_600_000;
 const DAY_MS = HOUR_MS * 24;
 const WEEK_MS = DAY_MS * 7;
-const ICON_BY_RT: Record<Runtime, string> = { codex: CODEX_ICON_SVG, gemini: GEMINI_ICON_SVG };
-const NAME_BY_RT: Record<Runtime, string> = { codex: 'Codex', gemini: 'Gemini' };
+const ICON_BY_RT: Record<Runtime, string> = {
+  codex: CODEX_ICON_SVG,
+  gemini: GEMINI_ICON_SVG,
+  claude: CLAUDE_ICON_SVG,
+};
+const NAME_BY_RT: Record<Runtime, string> = { codex: 'Codex', gemini: 'Gemini', claude: 'Claude' };
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 function esc(str: string): string {
@@ -229,7 +240,13 @@ function fmtUtcDate(ms: number, withHour = false, withYear = false): string {
 }
 
 function fmtPlanLabel(raw: string | null | undefined, rt: Runtime): string {
-  if (!raw || !raw.trim()) return rt === 'codex' ? 'Codex · 7-day quota' : 'Agy · 7-day quota';
+  if (!raw || !raw.trim()) {
+    return rt === 'codex'
+      ? 'Codex · 7-day quota'
+      : rt === 'claude'
+        ? 'Claude Code · 7-day quota'
+        : 'Agy · 7-day quota';
+  }
   const cleaned = raw.trim().toLowerCase();
   const known: Record<string, string> = {
     pro: 'Pro',
@@ -244,8 +261,36 @@ function fmtPlanLabel(raw: string | null | undefined, rt: Runtime): string {
   return `${label} · 7-day quota`;
 }
 
+const EMPTY_BUCKET_RT = {
+  tokens: { input: 0, cachedInput: 0, uncachedInput: 0, output: 0, reasoning: 0, total: 0, turns: 0 },
+  quota: {
+    weeklyTotalPct: 0,
+    weeklyLocalPct: 0,
+    weeklyRemotePct: 0,
+    fiveHourTotalPct: 0,
+    fiveHourLocalPct: 0,
+    fiveHourRemotePct: 0,
+    endWeeklyUsedPct: null,
+    endFiveHourUsedPct: null,
+  },
+  localActiveMinutes: 0,
+  tokensPerWeeklyPct: null,
+  inputPerWeeklyPct: null,
+  outputPerWeeklyPct: null,
+};
+
+function bucketRt(b: UsageSeriesBucket, rt: Runtime) {
+  return b[rt] ?? EMPTY_BUCKET_RT;
+}
+
+function selectedCycleOf(d: UsageAnalyticsResponse, rt: Runtime) {
+  return d.selectedWeeklyCycle[rt] ?? { summary: null, points: [] };
+}
+
 function getBucket(d: UsageAnalyticsResponse, rt: Runtime): QuotaBucketTelemetry | null {
-  return rt === 'codex' ? (d.quota?.primary ?? null) : (d.quota?.gemini ?? null);
+  if (rt === 'codex') return d.quota?.primary ?? null;
+  if (rt === 'claude') return d.quota?.claude ?? null;
+  return d.quota?.gemini ?? null;
 }
 
 function findWindow(bucket: QuotaBucketTelemetry | null, kind: '7d' | '5h'): QuotaWindowTelemetry | null {
@@ -261,11 +306,12 @@ function findWindow(bucket: QuotaBucketTelemetry | null, kind: '7d' | '5h'): Quo
 }
 
 function bucketTokens(b: UsageSeriesBucket, rt: Runtime): number {
-  return rt === 'codex' ? Math.max(b.codex.tokens.total, b.codex.accountTotalTokens ?? 0) : b.gemini.tokens.total;
+  if (rt === 'codex') return Math.max(b.codex.tokens.total, b.codex.accountTotalTokens ?? 0);
+  return bucketRt(b, rt).tokens.total;
 }
 
 function bucketDrain(b: UsageSeriesBucket, rt: Runtime, win: UsageQuotaWindow) {
-  const q = b[rt].quota;
+  const q = bucketRt(b, rt).quota;
   return win === '7d'
     ? { total: q.weeklyTotalPct, local: q.weeklyLocalPct, remote: q.weeklyRemotePct, end: q.endWeeklyUsedPct }
     : { total: q.fiveHourTotalPct, local: q.fiveHourLocalPct, remote: q.fiveHourRemotePct, end: q.endFiveHourUsedPct };
@@ -370,7 +416,7 @@ function renderSanctuaryCard(d: UsageAnalyticsResponse, s: UsageViewState, rt: R
   const bucket = getBucket(d, rt);
   const win7d = findWindow(bucket, '7d');
   const win5h = findWindow(bucket, '5h');
-  const summary = d.selectedWeeklyCycle[rt].summary;
+  const summary = selectedCycleOf(d, rt).summary;
   const nowMs = Date.parse(d.generatedAt) || Date.now();
 
   const precision: 'integer' | 'float' = win7d?.precision ?? (rt === 'codex' ? 'integer' : 'float');
@@ -452,7 +498,8 @@ function renderSanctuaryCard(d: UsageAnalyticsResponse, s: UsageViewState, rt: R
   const effWeek = d.weekEfficiency?.[rt];
   const curEff = effWeek?.current ?? null;
   const prevEff = effWeek?.previous ?? null;
-  const allTimeEff = d.efficiency[rt === 'codex' ? 'allTimeCodex' : 'allTimeGemini']?.weekly ?? null;
+  const allTimeEff =
+    d.efficiency[rt === 'codex' ? 'allTimeCodex' : rt === 'claude' ? 'allTimeClaude' : 'allTimeGemini']?.weekly ?? null;
   const curPerPct = curEff?.totalPerPct ?? null;
   const prevPerPct = prevEff?.totalPerPct ?? null;
   let deltaHtml = '';
@@ -576,9 +623,9 @@ function renderPeriodTable(d: UsageAnalyticsResponse, s: UsageViewState): string
     const b = d.buckets[i];
     for (const rt of rts) {
       const tok = bucketTokens(b, rt);
-      const t = b[rt].tokens;
+      const t = bucketRt(b, rt).tokens;
       const q = bucketDrain(b, rt, win);
-      const mins = b[rt].localActiveMinutes;
+      const mins = bucketRt(b, rt).localActiveMinutes;
       const isIdle = tok <= 0 && q.total <= 0 && q.local <= 0 && q.remote <= 0 && mins <= 0 && q.end == null;
       if (isIdle) continue;
       const tracked = q.end != null || q.total > 0 || q.local > 0 || q.remote > 0;
@@ -616,14 +663,15 @@ function renderPeriodTable(d: UsageAnalyticsResponse, s: UsageViewState): string
         tracked = false;
       for (const b of d.buckets) {
         tokSum += bucketTokens(b, rt);
-        uncachedSum += b[rt].tokens.uncachedInput;
-        cachedSum += b[rt].tokens.cachedInput;
-        outSum += b[rt].tokens.output;
+        const bt = bucketRt(b, rt);
+        uncachedSum += bt.tokens.uncachedInput;
+        cachedSum += bt.tokens.cachedInput;
+        outSum += bt.tokens.output;
         const q = bucketDrain(b, rt, win);
         localSum += q.local;
         remoteSum += q.remote;
         totalDrain += q.total;
-        minsSum += b[rt].localActiveMinutes;
+        minsSum += bt.localActiveMinutes;
         if (q.end != null || q.total > 0) tracked = true;
       }
       return `<tr class="uc-${rt}">
@@ -668,7 +716,7 @@ function renderPeriodTable(d: UsageAnalyticsResponse, s: UsageViewState): string
 function renderDeepFooter(d: UsageAnalyticsResponse, s: UsageViewState): string {
   const rts = scopedRuntimes(s.deepScope);
   const parts = rts.map((rt) => {
-    const summary = d.selectedWeeklyCycle[rt].summary;
+    const summary = selectedCycleOf(d, rt).summary;
     const bucket = getBucket(d, rt);
     const win7d = findWindow(bucket, '7d');
     const win5h = findWindow(bucket, '5h');
@@ -738,9 +786,10 @@ function renderDeepBreakdown(d: UsageAnalyticsResponse, s: UsageViewState): stri
           <select class="uc-scope" data-uc-deep-scope="1" aria-label="Filter by provider">
             ${(
               [
-                ['all', 'Both providers'],
+                ['all', 'All providers'],
                 ['codex', 'Codex'],
                 ['gemini', 'Gemini'],
+                ['claude', 'Claude'],
               ] as const
             )
               .map(([val, label]) => `<option value="${val}"${val === s.deepScope ? ' selected' : ''}>${label}</option>`)
@@ -840,6 +889,7 @@ export function renderUsageTabHtml(s: UsageViewState): string {
     <div class="uc-pair">
       ${renderSanctuaryCard(d, s, 'codex')}
       ${renderSanctuaryCard(d, s, 'gemini')}
+      ${renderSanctuaryCard(d, s, 'claude')}
     </div>
     <details class="uc-more" data-uc-more="1"${s.breakdownOpen ? ' open' : ''}>
       <summary>
@@ -956,7 +1006,7 @@ function buildPaceModel(d: UsageAnalyticsResponse, rt: Runtime, range: UsagePace
   const nowMs = Date.parse(d.generatedAt) || Date.now();
   const bucket = getBucket(d, rt);
   const win7d = findWindow(bucket, '7d');
-  const curObj = d.selectedWeeklyCycle[rt];
+  const curObj = selectedCycleOf(d, rt);
   const prevObj = d.previousWeeklyCycle?.[rt] ?? null;
   const summary = curObj.summary;
   const colorVar = `var(--${rt})`;
@@ -1745,7 +1795,7 @@ function drawVolumePlot(
           other = 0;
         for (const rt of rts) {
           const tot = bucketTokens(b, rt);
-          const t = b[rt].tokens;
+          const t = bucketRt(b, rt).tokens;
           fresh += t.uncachedInput;
           cached += t.cachedInput;
           output += t.output;
@@ -1823,7 +1873,7 @@ function drawVolumePlot(
     const srParts: string[] = [stamp];
     for (const rt of rts) {
       const tot = bucketTokens(b, rt);
-      const t = b[rt].tokens;
+      const t = bucketRt(b, rt).tokens;
       content += tipRow(NAME_BY_RT[rt], `${exact(tot)} tokens`, `var(--${rt})`);
       srParts.push(`${NAME_BY_RT[rt]} ${exact(tot)} tokens`);
       if (t.total > 0) {
