@@ -111,6 +111,7 @@ function installPlugin() {
     ['dist/server/worker-bridge-mcp.mjs'],
     ['dist/server/wait-watcher.mjs'],
     ['dist/server/worktree-worker.mjs'],
+    ['dist/server/portfolio-sync.mjs'],
     ['dist/ui/center.html'],
     ['dist/sidecar/index.html', 'sidecars/board/index.html'],
     ['dist/sidecar/styles.css', 'sidecars/board/styles.css'],

@@ -292,7 +292,7 @@ function summarizeSnapshotForModel(snap: SwarmSnapshot, opts: StatusOptions): st
     !compact && `Codex: ${snap.codex ? `${snap.codex.version} (${snap.codex.source})` : 'initializing'}`,
     !compact && gemini,
     !compact && claude,
-    `Board head: #${snap.swarm.head} | Workers: ${live.length} live, ${active} working, ${waiting} waiting, ${snap.swarm.approvals.length} pending approval(s)`,
+    `Board head: #${snap.swarm.head} | Workers: ${live.length} live, ${active} working, ${waiting} waiting, ${snap.swarm.approvals.length} pending approval(s)${snap.swarm.budgetGuard && snap.swarm.budgetGuard !== 'off' ? ` | budget_guard=${snap.swarm.budgetGuard}` : ''}`,
     fleet && `Swarms: ${snap.swarms.length} total`,
   ].filter(Boolean) as string[];
   if (!compact) {
@@ -2295,10 +2295,12 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           'unarchive',
           'merge_team',
           'set_overseer_mode',
+          'set_budget_guard',
         ]),
         worker: z.string().optional(),
         team: z.string().optional(),
         overseer_mode: overseerMode.optional(),
+        budget_guard: budgetGuard.optional(),
         text: z.string().optional(),
         approval_id: z.string().optional(),
         proposal_id: z.string().optional(),
@@ -2335,6 +2337,8 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           result = { ...await orchestrator.mergeTeamBranchAsync({ swarmId: args.swarm_id, team: args.team, squash: args.squash }) };
         } else if (args.action === 'set_overseer_mode' && args.worker && args.overseer_mode) {
           result = { member: orchestrator.setOverseerMode({ swarmId: args.swarm_id, worker: args.worker, mode: args.overseer_mode }) };
+        } else if (args.action === 'set_budget_guard' && args.budget_guard) {
+          result = { budgetGuard: orchestrator.setBudgetGuard({ swarmId: args.swarm_id, mode: args.budget_guard }) };
         } else if (args.action === 'merge' && args.worker) {
           result = (await orchestrator.mergeWorktreeAsync({
             swarmId: args.swarm_id,

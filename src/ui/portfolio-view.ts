@@ -247,6 +247,7 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
       })()
     : `<div class="pf-empty">Seleccioná un frente de la lista.</div>`;
 
+  const cp = manifest.guardrails?.shared_compute_policy;
   const sep = manifest.guardrails?.separate_work_context;
 
   return `
@@ -288,9 +289,9 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
           <span class="text-xs muted">${totalDirty} dirty · ${totalAhead} ahead sin mergear</span>
         </div>
         <div class="pf-kpi">
-          <span class="kpi-label">Foco actual</span>
-          <strong class="kpi-val" style="font-size:15px;">Iterar Command Center</strong>
-          <span class="text-xs muted">Absorción pausada por decisión tuya</span>
+          <span class="kpi-label">Tope nube compartido</span>
+          <strong class="kpi-val mono" style="font-size:16px;">${cp ? `USD ${cp.monthly_budget_cap_usd}/mes` : 'Coexistencia'}</strong>
+          <span class="text-xs muted">${cp ? `${cp.cpu_vm_total_vcpu} vCPU CPU + ${cp.gpu_reserved_vcpu} vCPU GPU · solo créditos` : 'Absorción pausada por decisión tuya'}</span>
         </div>
       </div>
 
@@ -309,6 +310,20 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
         <div class="pf-list">${listHtml || '<div class="pf-empty text-xs muted">Sin frentes en este filtro.</div>'}</div>
         <div class="pf-detail">${detailHtml}</div>
       </div>
+
+      ${
+        cp
+          ? `<div class="pf-box">
+              <div class="pf-box-label">${esc(cp.title)}</div>
+              <div class="pf-front-metrics mono text-xs" style="margin-bottom:6px;">
+                <span class="pf-metric is-info">CPU VM: ${cp.cpu_vm_total_vcpu} vCPU (${Object.entries(cp.cpu_split).map(([k, v]) => `${esc(k)} ${v}`).join(' / ')})</span>
+                <span class="pf-metric is-accent">Reserva GPU: ${cp.gpu_reserved_vcpu} vCPU</span>
+                <span class="pf-metric is-warn">Tope: USD ${cp.monthly_budget_cap_usd}/mes (solo créditos)</span>
+              </div>
+              <div class="text-xs muted">${esc(cp.gpu_plan)} · ${esc(cp.funding_rule)} ${esc(cp.safety_rule)}</div>
+            </div>`
+          : ''
+      }
 
       ${
         sep

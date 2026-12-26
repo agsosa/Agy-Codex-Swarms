@@ -1,12 +1,12 @@
 {
   "name": "agy-codex-swarms",
-  "displayName": "Agy-Codex-Swarms",
-  "description": "Assign files to Codex, Gemini, and Claude (Opus 5.6 / Sonnet 5.6 / Haiku 5.5) workers in separate Git worktrees with quota-aware tiered routing, then review and merge their changes.",
-  "version": "1.1.0",
+  "displayName": "Command Center (Agy-Codex-Swarms)",
+  "description": "Multi-runtime Command Center orchestrating Codex, Gemini, and Claude Max 20x (Opus 5.6 / Sonnet 5.6 / Haiku 5.5) workers in isolated Git worktrees with auto-routing, budget guardrails, blind cross-family review, Portfolio HQ, and built-in Manual.",
+  "version": "1.2.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Start a Swarm and list available Codex, Gemini, and Claude models",
-    "Run a hybrid Claude Sonnet 5.6 + Codex Astra 6.3 team in separate worktrees and review diffs",
-    "Check swarm status, quota posture, and merge ready worktrees"
+    "Open Command Center and check live Codex, Gemini, and Claude quota posture",
+    "Run a swarm with runtime='auto', model_tier='builder', budget_guard='warn', and blind cross_family_review",
+    "Audit worktrees read-only with claude-haiku-5-5 and summarize merge readiness"
   ]
 }

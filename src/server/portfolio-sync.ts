@@ -39,6 +39,17 @@ export interface PortfolioFrontManifest {
   kickoff_prompt: string;
 }
 
+export interface SharedComputePolicy {
+  title: string;
+  cpu_vm_total_vcpu: number;
+  cpu_split: Record<string, number>;
+  gpu_reserved_vcpu: number;
+  gpu_plan: string;
+  monthly_budget_cap_usd: number;
+  funding_rule: string;
+  safety_rule: string;
+}
+
 export interface PortfolioManifest {
   schema_version: string;
   updated_at: string;
@@ -48,6 +59,7 @@ export interface PortfolioManifest {
   guardrails?: {
     never_kill_inflight_external_turns?: boolean;
     audit_unmerged_worktrees_before_cleanup?: boolean;
+    shared_compute_policy?: SharedComputePolicy;
     separate_work_context?: {
       name: string;
       paths: string[];
@@ -164,29 +176,43 @@ async function scanExternalProcessesReadOnly(): Promise<ProcessScan> {
     'fabricas-kernel': [],
     investigaciones: [],
   };
-  let codexDesktopCount = 0;
-  if (process.platform === 'win32') return { t3ByFront, codexDesktopCount };
+  if (process.platform === 'win32') return { t3ByFront, codexDesktopCount: 0 };
 
-  // Strictly read-only inspection via `ps` + `/proc/<pid>/cwd` on Linux
-  const psOut = await execFileText('ps', ['-eo', 'pid=,args='], undefined, 2500);
-  if (!psOut) return { t3ByFront, codexDesktopCount };
+  // Strictly read-only inspection via `ps` + `/proc/<pid>/cwd` on Linux.
+  // Match ONLY real `comm === 'claude'` processes (skip `sh` / `systemd-run` wrappers & Electron claude-desktop)
+  // and deduplicate by session/worktree so each active T3 Code session is counted once.
+  const psOut = await execFileText('ps', ['-eo', 'pid=,comm=,args='], undefined, 2500);
+  if (!psOut) return { t3ByFront, codexDesktopCount: 0 };
 
   const lines = psOut.split(/\r?\n/);
   const claudePids: Array<{ pid: string; args: string }> = [];
+  const codexThreads = new Set<string>();
+  let standaloneCodexServers = 0;
+
   for (const line of lines) {
-    const m = /^\s*(\d+)\s+(.*)$/.exec(line);
+    const m = /^\s*(\d+)\s+(\S+)\s+(.*)$/.exec(line);
     if (!m) continue;
-    const [, pid, args] = m;
-    if (/\bclaude\b/.test(args) && !args.includes('agy-codex-swarms') && !args.includes('agyswarm')) {
-      if (args.includes('--output-format') || args.includes('--resume') || args.includes('t3') || /\bclaude\s/.test(args)) {
-        claudePids.push({ pid, args });
-      }
+    const [, pid, comm, args] = m;
+    if (comm === 'claude' && !args.includes('agy-codex-swarms') && !args.includes('agyswarm')) {
+      claudePids.push({ pid, args });
+      continue;
     }
-    if (/codex/i.test(args) && /desktop|app-server/i.test(args) && !args.includes('agy-codex-swarms') && !args.includes('mcp-server')) {
-      codexDesktopCount += 1;
+    const threadMatch = /codex:\/\/threads\/([A-Za-z0-9_-]+)/.exec(args);
+    if (threadMatch) {
+      codexThreads.add(threadMatch[1]);
+      continue;
+    }
+    if (
+      comm === 'codex' &&
+      /app-server/.test(args) &&
+      !args.includes('agy-codex-swarms') &&
+      !args.includes('agyswarm')
+    ) {
+      standaloneCodexServers += 1;
     }
   }
 
+  const seenT3Keys = new Set<string>();
   for (const proc of claudePids) {
     let cwd = '';
     try {
@@ -195,13 +221,18 @@ async function scanExternalProcessesReadOnly(): Promise<ProcessScan> {
     } catch {
       cwd = '';
     }
-    const hay = `${cwd} ${proc.args}`;
+    const hay = `${proc.args} ${cwd}`;
     if (!hay.includes('.t3/worktrees/')) continue;
-    const wtMatch = /\.t3\/worktrees\/([^/\s]+)(?:\/([^/\s]+))?/.exec(hay);
+    const wtMatch = /\.t3\/worktrees\/([^/\s'"]+)(?:\/([^/\s'"]+))?/.exec(hay);
     if (!wtMatch) continue;
     const bucket = wtMatch[1].toLowerCase();
     const leaf = wtMatch[2] || bucket;
-    const modelMatch = /--model\s+([^\s]+)/.exec(proc.args);
+    const sidMatch = /--(?:session-id|resume)(?:=|\s+)([^\s]+)/.exec(proc.args);
+    const dedupKey = sidMatch ? `sid:${sidMatch[1]}` : `wt:${bucket}/${leaf}:${proc.pid}`;
+    if (seenT3Keys.has(dedupKey)) continue;
+    seenT3Keys.add(dedupKey);
+
+    const modelMatch = /--model(?:=|\s+)([^\s]+)/.exec(proc.args);
     const label = `${bucket}/${leaf}${modelMatch ? ` (${modelMatch[1]})` : ''}`;
     if (bucket === 'brielu') t3ByFront.brielu.push(label);
     else if (bucket === 'bay9') t3ByFront.bay9.push(label);
@@ -209,7 +240,10 @@ async function scanExternalProcessesReadOnly(): Promise<ProcessScan> {
     else t3ByFront['fabricas-kernel'].push(label);
   }
 
-  return { t3ByFront, codexDesktopCount };
+  return {
+    t3ByFront,
+    codexDesktopCount: codexThreads.size > 0 ? codexThreads.size : standaloneCodexServers,
+  };
 }
 
 function getWorktreeTargetsForFront(frontId: string): { dirs: string[]; source: string } {
@@ -286,6 +320,22 @@ function renderPortfolioMarkdown(manifest: PortfolioManifest): string {
     }
     lines.push(`- **Próximo paso:** ${f.next_action}`);
     lines.push('');
+  }
+  if (manifest.guardrails?.shared_compute_policy) {
+    const cp = manifest.guardrails.shared_compute_policy;
+    const splitStr = Object.entries(cp.cpu_split)
+      .map(([k, v]) => `${k}: ${v} vCPU`)
+      .join(' · ');
+    lines.push(
+      '## Política Compartida de Cómputo y Créditos',
+      '',
+      `- **${cp.title}**`,
+      `- **CPU VM (${cp.cpu_vm_total_vcpu} vCPU):** ${splitStr} · **Reserva GPU:** ${cp.gpu_reserved_vcpu} vCPU`,
+      `- **Plan GPU:** ${cp.gpu_plan}`,
+      `- **Tope mensual compartido:** USD ${cp.monthly_budget_cap_usd}/mes (${cp.funding_rule})`,
+      `- **Regla de seguridad:** ${cp.safety_rule}`,
+      '',
+    );
   }
   if (manifest.guardrails?.separate_work_context) {
     const sep = manifest.guardrails.separate_work_context;

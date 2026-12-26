@@ -949,6 +949,7 @@ function renderHeader(): void {
   metaLine.textContent = [
     `${working} working`,
     `${waiting} idle`,
+    snap.swarm.budgetGuard && snap.swarm.budgetGuard !== 'off' ? `guard:${snap.swarm.budgetGuard}` : null,
     snap.swarm.hierarchical ? `${leads} lead${leads === 1 ? '' : 's'}` : null,
     snap.swarm.hierarchical ? `${overseers} overseer${overseers === 1 ? '' : 's'}` : null,
     groupCount > 0 ? `${groupCount} group${groupCount === 1 ? '' : 's'}` : null,
@@ -1016,7 +1017,9 @@ function renderApprovals(): void {
       (a) => `
       <div class="approval-item">
         <div style="font-size:12px;flex:1;min-width:0;">
-          <strong>@${esc(a.worker)}</strong> · <span class="pill pill-warn">${esc(a.kind)}</span> ${esc(a.summary)}
+          <strong>@${esc(a.worker)}</strong>
+          ${a.runtime ? ` <span class="pill ${a.runtime === 'claude' ? 'pill-claude' : a.runtime === 'gemini' ? 'pill-gemini' : ''}">${esc(a.runtime)}</span>` : ''}
+          · <span class="pill pill-warn">${esc(a.kind)}</span> ${esc(a.summary)}
         </div>
         <div class="approval-actions">
           <button class="btn btn-primary btn-sm" data-appr-act="approve" data-appr-id="${esc(a.id)}">Approve</button>

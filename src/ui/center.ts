@@ -2934,6 +2934,7 @@ function renderAll(): void {
           <div class="approval-row">
             <div>
               <strong>${esc(a.swarmTitle)}</strong> · <strong>@${esc(a.worker)}</strong>
+              ${a.runtime ? `<span class="pill ${a.runtime === 'claude' ? 'pill-claude' : a.runtime === 'gemini' ? 'pill-gemini' : ''}">${esc(a.runtime)}</span>` : ''}
               <span class="pill pill-warn">${esc(a.kind)}</span>
               <div class="text-xs">${esc(a.summary)}</div>
             </div>
@@ -3038,6 +3039,7 @@ function renderFleetCards(list: SwarmSummaryItem[], nonArchivedCount: number): v
             ${s.erroredCount > 0 ? `<span class="pill pill-err">${s.erroredCount} error${s.erroredCount === 1 ? '' : 's'}</span>` : ''}
             ${(s.attentionCount ?? 0) > 0 ? `<span class="pill pill-warn">${s.attentionCount} alert${s.attentionCount === 1 ? '' : 's'}</span>` : ''}
             <span class="pill">${s.postCount} posts</span>
+            ${s.budgetGuard && s.budgetGuard !== 'off' ? `<span class="pill ${s.budgetGuard === 'enforce' ? 'pill-warn' : 'pill-accent'}" title="Quota budget guardrail">guard: ${esc(s.budgetGuard)}</span>` : ''}
             ${tokTotal > 0 ? `<span class="pill mono" title="Total tokens across workers">${esc(fmtTokens(tokTotal))} tok</span>` : ''}
             ${telemetryBadges(s)}
             ${s.hierarchical && s.leadCount ? `<span class="pill pill-lead">${s.leadCount} lead${s.leadCount === 1 ? '' : 's'}</span>` : ''}
@@ -3071,6 +3073,11 @@ function renderFleetCards(list: SwarmSummaryItem[], nonArchivedCount: number): v
               ${(s.artifactCount ?? 0) > 0 ? `<button class="btn btn-sm" data-open-drawer-reports="${esc(s.id)}">Reports (${s.artifactCount})</button>` : ''}
               ${s.activeCount > 0 ? `<button class="btn btn-danger btn-sm" data-kill-all="${esc(s.id)}">Stop all</button>` : ''}
               <button class="btn btn-ghost btn-sm" data-toggle-archive="${esc(s.id)}" data-archived="${s.archived ? '1' : '0'}">${s.archived ? 'Restore' : 'Archive'}</button>
+              <select class="select select-sm" data-swarm-budget-guard="${esc(s.id)}" aria-label="Budget guard for ${esc(s.title)}" title="Quota budget guard (off / warn / enforce)">
+                <option value="off"${(s.budgetGuard ?? 'off') === 'off' ? ' selected' : ''}>Guard: off</option>
+                <option value="warn"${s.budgetGuard === 'warn' ? ' selected' : ''}>Guard: warn</option>
+                <option value="enforce"${s.budgetGuard === 'enforce' ? ' selected' : ''}>Guard: enforce</option>
+              </select>
             </div>
           </div>
         </article>
@@ -3143,15 +3150,19 @@ function renderDrawer(loading = false): void {
   $('drawer-dot').className = `status-dot ${swarm.approvals.length > 0 ? 'dot-approval' : working > 0 ? 'dot-working' : 'dot-waiting'}`;
 
   const banner = $('drawer-conv-banner');
-  if (swarm.conversationId) {
-    banner.classList.remove('hidden');
-    banner.innerHTML = `
-      <span>Chat <strong>${esc(swarm.conversationTitle || swarm.conversationId)}</strong></span>
-      <button class="btn btn-sm" data-copy-conv="${esc(swarm.conversationId)}">Copy chat link</button>
-    `;
-  } else {
-    banner.classList.add('hidden');
-  }
+  const guardMode = swarm.budgetGuard ?? 'off';
+  banner.classList.remove('hidden');
+  banner.innerHTML = `
+    <span style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      ${swarm.conversationId ? `<span>Chat <strong>${esc(swarm.conversationTitle || swarm.conversationId)}</strong></span>` : '<span class="muted">Swarm controls</span>'}
+      <select class="select select-sm" data-swarm-budget-guard="${esc(swarm.id)}" aria-label="Budget guard" title="Quota budget guard (off / warn / enforce)">
+        <option value="off"${guardMode === 'off' ? ' selected' : ''}>Guard: off</option>
+        <option value="warn"${guardMode === 'warn' ? ' selected' : ''}>Guard: warn</option>
+        <option value="enforce"${guardMode === 'enforce' ? ' selected' : ''}>Guard: enforce</option>
+      </select>
+    </span>
+    ${swarm.conversationId ? `<button class="btn btn-sm" data-copy-conv="${esc(swarm.conversationId)}">Copy chat link</button>` : ''}
+  `;
 
   const locksStrip = $('drawer-locks-strip');
   const activeLocks = swarm.locks ?? [];
@@ -4245,6 +4256,20 @@ function wireEvents(): void {
   document.addEventListener('change', (ev) => {
     const t = ev.target as HTMLElement | null;
     if (!t) return;
+    if (t instanceof HTMLSelectElement && t.dataset.swarmBudgetGuard) {
+      const swarmId = t.dataset.swarmBudgetGuard;
+      const mode = t.value as 'off' | 'warn' | 'enforce';
+      void callServer<{ snapshot?: SwarmSnapshot }>('ui_control', {
+        swarm_id: swarmId,
+        action: 'set_budget_guard',
+        budget_guard: mode,
+        include_swarm: state.drawerSwarmId === swarmId,
+      }).then((res) => {
+        if (res?.snapshot) applySnapshot(res.snapshot);
+        if (res) showToast(`Budget guard → ${mode}`);
+      });
+      return;
+    }
     if (t.id === 'dm-by-group') {
       state.drawerMembersByGroup = (t as HTMLInputElement).checked;
       renderDrawer();
