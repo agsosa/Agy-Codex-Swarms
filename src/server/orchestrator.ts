@@ -30,10 +30,12 @@ import {
   type JsonRpcServerRequest,
 } from './codex-client.js';
 import { QuotaTracker, type DialogueActivityCheck } from './quota-tracker.js';
+import { PolicyStore } from './policy-store.js';
 import {
   evaluateQuotaPosture,
   pickCrossFamilyReviewer,
   resolveAutoRoutingAndBudget,
+  type QuotaPolicyConfig,
 } from './quota-policy.js';
 import { UsageAnalyticsStore } from './usage-analytics.js';
 import type {
@@ -587,6 +589,7 @@ export class SwarmOrchestrator extends EventEmitter {
   readonly store: BoardStore;
   readonly codex: CodexAppServerClient;
   readonly quota: QuotaTracker;
+  readonly policy: PolicyStore;
   readonly usageAnalytics: UsageAnalyticsStore;
   readonly locks = new ResourceLockManager(() => this.store.bumpRevision());
   private readonly deferredRemovals = new Set<NodeJS.Timeout>();
@@ -632,6 +635,7 @@ export class SwarmOrchestrator extends EventEmitter {
     this.gemini.on('notification', (n: JsonRpcNotification) => this.handleNotification(n));
     this.claude.on('notification', (n: JsonRpcNotification) => this.handleNotification(n));
     this.quota = new QuotaTracker(opts.dataDir);
+    this.policy = new PolicyStore(opts.dataDir);
     this.usageAnalytics = new UsageAnalyticsStore(opts.dataDir);
     this.usageAnalytics.seedFromExistingDataDir();
     this.quota.attachAnalytics(
@@ -1142,7 +1146,7 @@ export class SwarmOrchestrator extends EventEmitter {
         .map((m) => normalizeRuntime(m.runtime)),
     );
     if (liveRuntimes.size > 0) {
-      const posture = evaluateQuotaPosture(this.quota.getSnapshot(now));
+      const posture = evaluateQuotaPosture(this.quota.getSnapshot(now), this.policy.get());
       for (const rt of liveRuntimes) {
         const rp = posture.runtimes[rt];
         if (rp.band === 'CRITICAL_SURVIVAL_MODE') {
@@ -1321,6 +1325,22 @@ export class SwarmOrchestrator extends EventEmitter {
     return mode;
   }
 
+  getQuotaPolicy(): QuotaPolicyConfig {
+    return this.policy.get();
+  }
+
+  updateQuotaPolicy(patch: unknown): QuotaPolicyConfig {
+    const updated = this.policy.update(patch);
+    this.store.bumpRevision();
+    return updated;
+  }
+
+  resetQuotaPolicy(): QuotaPolicyConfig {
+    const reset = this.policy.reset();
+    this.store.bumpRevision();
+    return reset;
+  }
+
   setOverseerMode(params: { swarmId?: string; worker: string; mode: OverseerMode }): SwarmMember {
     const swarm = this.requireSwarm(params.swarmId);
     const member = this.requireMember(swarm.id, params.worker);
@@ -1452,7 +1472,9 @@ export class SwarmOrchestrator extends EventEmitter {
       targets.push({ name: baseName, brief: opts.brief, focus: defaultFocus });
     }
 
-    const effectiveBudgetGuard: BudgetGuardMode = opts.budgetGuard ?? swarm.budgetGuard ?? 'off';
+    const activePolicy = this.policy.get();
+    const effectiveBudgetGuard: BudgetGuardMode =
+      opts.budgetGuard ?? swarm.budgetGuard ?? activePolicy.defaultBudgetGuard;
     const inferredRuntime = inferRuntimeFromModel(opts.model);
     let runtime: WorkerRuntime =
       opts.runtime && opts.runtime !== 'auto' ? opts.runtime : inferredRuntime;
@@ -1489,6 +1511,7 @@ export class SwarmOrchestrator extends EventEmitter {
         batchSize: targets.length,
         priority: opts.priority,
         inferredRuntime,
+        policy: activePolicy,
       });
       if (decision.blockedReason) {
         throw new Error(decision.blockedReason);
@@ -2166,6 +2189,7 @@ export class SwarmOrchestrator extends EventEmitter {
       model: config.model,
       effort: config.effort,
       quota: this.quota.getSnapshot(),
+      policy: this.policy.get(),
     });
     if (!picked) {
       return {

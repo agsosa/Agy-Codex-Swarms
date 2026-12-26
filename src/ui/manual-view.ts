@@ -94,13 +94,14 @@ export function renderManualTabHtml(): string {
 
       <!-- 1. Full-width Models & Tiers matrix (never cramped or clipped) -->
       <section id="man-tiers" class="man-card">
-        <div class="man-card-head">
+        <div class="man-card-head" style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;">
           <div>
             <div class="pf-box-label" style="margin-bottom:2px;">1. Ruteo automático por Tiers</div>
             <div class="text-xs muted">
               Combiná <code>runtime="auto"</code> + <code>model_tier="cheap" | "builder" | "top"</code> para elegir el runtime más sano y el modelo justo para cada tarea.
             </div>
           </div>
+          <button type="button" class="btn btn-sm" data-center-view="settings">Editar en Settings →</button>
         </div>
 
         <div class="man-table-wrap">
@@ -175,13 +176,14 @@ export function renderManualTabHtml(): string {
 
       <!-- 2. Visual Quota Bands & budget_guard -->
       <section id="man-quotas" class="man-card">
-        <div class="man-card-head">
+        <div class="man-card-head" style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;">
           <div>
             <div class="pf-box-label" style="margin-bottom:2px;">2. Bandas automáticas de cuota y <code>budget_guard</code></div>
             <div class="text-xs muted">
-              Cambialo desde el selector <strong>Guard: off | warn | enforce</strong> en cada tarjeta de <strong>Fleet</strong> o Drawer, o vía <code>codex_swarm_init</code> / <code>set_budget_guard</code>.
+              Cambialo por swarm desde <strong>Guard: off | warn | enforce</strong> en <strong>Fleet</strong>/Drawer, o ajustá el default y los porcentajes globalmente en <strong>Settings</strong>.
             </div>
           </div>
+          <button type="button" class="btn btn-sm" data-center-view="settings">Editar bandas en Settings →</button>
         </div>
 
         <div class="man-band-grid">
@@ -236,6 +238,10 @@ export function renderManualTabHtml(): string {
             <div class="man-feature-row">
               <button type="button" class="man-tab-jump" data-center-view="portfolio">Portfolio</button>
               <span class="text-xs">Mapa Maestro de tus 5 frentes + política compartida de vCPU/L4/créditos con botón <strong>↻ Re-escanear en vivo</strong> (read-only).</span>
+            </div>
+            <div class="man-feature-row">
+              <button type="button" class="man-tab-jump" data-center-view="settings">Settings</button>
+              <span class="text-xs">Editor en vivo de bandas de cuota, <code>budget_guard</code> por defecto, prioridad de runtimes y matriz de modelos por tier (guardado en <code>policy.json</code> sin recompilar).</span>
             </div>
             <div class="man-feature-row">
               <span class="man-tab-jump is-static">Manual</span>

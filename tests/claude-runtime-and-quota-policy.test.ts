@@ -19,6 +19,7 @@ import {
   resolveAutoRoutingAndBudget,
 } from '../src/server/quota-policy.js';
 import { loadOrSyncPortfolio } from '../src/server/portfolio-sync.js';
+import { PolicyStore } from '../src/server/policy-store.js';
 import { SwarmOrchestrator } from '../src/server/orchestrator.js';
 import { QuotaTracker } from '../src/server/quota-tracker.js';
 import {
@@ -914,6 +915,87 @@ test('loadOrSyncPortfolio loads PORTFOLIO_MANIFEST.json cleanly in read-only mod
     assert.equal(res.refreshed, false);
     assert.equal(res.manifest?.fronts.length, 1);
     assert.equal(res.manifest?.fronts[0].id, 'bay9');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PolicyStore persists custom thresholds, guard default, and tier models live without rebuild', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-policy-store-'));
+  try {
+    const store = new PolicyStore(dir);
+    const initial = store.get();
+    assert.equal(initial.defaultBudgetGuard, 'off');
+    assert.equal(initial.bands.conservationThresholdPct, 40);
+    assert.equal(initial.bands.criticalThresholdPct, 20);
+    assert.equal(initial.normalModels.claude.builder.model, 'claude-opus-5-6');
+    assert.equal(initial.conservationModels.claude.builder.model, 'claude-sonnet-5-6');
+
+    // Save custom policy (including critical >= conservation which must auto-clamp safely)
+    const updated = store.update({
+      defaultBudgetGuard: 'enforce',
+      runtimePriority: ['codex', 'claude', 'gemini'],
+      bands: {
+        conservationThresholdPct: 55,
+        criticalThresholdPct: 60,
+        conservationMaxActiveWorkers: 3,
+        preResetWindowMins: 60,
+        preResetMinRemainingPct: 15,
+      },
+      normalModels: {
+        claude: { builder: { model: 'claude-sonnet-5-6', effort: 'high' } },
+      },
+    });
+
+    assert.equal(updated.defaultBudgetGuard, 'enforce');
+    assert.deepEqual(updated.runtimePriority, ['codex', 'claude', 'gemini']);
+    assert.equal(updated.bands.conservationThresholdPct, 55);
+    assert.equal(updated.bands.criticalThresholdPct, 54); // clamped below conservation
+    assert.equal(updated.bands.conservationMaxActiveWorkers, 3);
+    assert.equal(updated.normalModels.claude.builder.model, 'claude-sonnet-5-6');
+    assert.equal(updated.normalModels.claude.builder.effort, 'high');
+
+    // Update critical threshold to 25% so 52% remaining sits cleanly in CONSERVATION_MODE (26%..55%)
+    store.update({ bands: { criticalThresholdPct: 25 } });
+
+    // Reload from a fresh PolicyStore instance to prove disk persistence
+    const reloaded = new PolicyStore(dir).get();
+    assert.equal(reloaded.defaultBudgetGuard, 'enforce');
+    assert.equal(reloaded.bands.conservationThresholdPct, 55);
+    assert.equal(reloaded.bands.criticalThresholdPct, 25);
+    assert.equal(reloaded.normalModels.claude.builder.model, 'claude-sonnet-5-6');
+
+    // Verify resolveAutoRoutingAndBudget honors the custom policy (e.g. 52% left now triggers CONSERVATION_MODE!)
+    const tracker = new QuotaTracker(dir);
+    const nowMs = Date.UTC(2026, 11, 26, 15, 0, 0);
+    tracker.recordSparseNotification(
+      {
+        rateLimits: parseClaudeRateLimitEvent({
+          status: 'allowed',
+          unifiedWindows: { seven_day: { utilization: 0.48, resetsAt: Math.floor(nowMs / 1000) + 5 * 86400 } },
+        }),
+      },
+      nowMs,
+    );
+    const snap = tracker.getSnapshot(nowMs);
+    const posture = evaluateQuotaPosture(snap, reloaded);
+    assert.equal(posture.runtimes.claude.band, 'CONSERVATION_MODE'); // 52% <= custom 55%!
+
+    const decision = resolveAutoRoutingAndBudget({
+      quota: snap,
+      availableRuntimes: ['claude'],
+      requestedRuntime: 'auto',
+      modelTier: 'builder',
+      policy: reloaded,
+    });
+    assert.equal(decision.model, 'claude-sonnet-5-6');
+    assert.equal(decision.effort, 'medium');
+
+    // Reset restores factory defaults
+    const reset = store.reset();
+    assert.equal(reset.defaultBudgetGuard, 'off');
+    assert.equal(reset.bands.conservationThresholdPct, 40);
+    assert.equal(reset.normalModels.claude.builder.model, 'claude-opus-5-6');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

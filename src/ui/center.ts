@@ -67,9 +67,16 @@ import {
   type PortfolioFilter,
 } from './portfolio-view.js';
 import { renderManualTabHtml } from './manual-view.js';
+import {
+  clonePolicy,
+  createInitialSettingsState,
+  renderSettingsTabHtml,
+  type PolicyApiResponse,
+} from './settings-view.js';
+import type { BudgetGuardMode, ModelTier } from '../server/types.js';
 
 type FilterMode = 'active' | 'all' | 'attention' | 'archived';
-type CenterView = 'cards' | 'graph' | 'usage' | 'portfolio' | 'manual';
+type CenterView = 'cards' | 'graph' | 'usage' | 'portfolio' | 'settings' | 'manual';
 type GraphLayout = 'map' | 'grid';
 type DrawerTab = 'board' | 'members' | 'reports' | 'graph' | 'worker';
 type MembersStatusFilter = 'all' | 'working' | 'attention' | 'high_ctx';
@@ -199,6 +206,7 @@ const state = {
   usage: createInitialUsageState(),
   usageLastFetchedAt: 0,
   portfolio: createInitialPortfolioState(),
+  settings: createInitialSettingsState(),
   manualRendered: false,
   polling: false,
   pollStartedAt: 0,
@@ -467,7 +475,12 @@ function renderQuotaCardHtml(
 
 function renderQuotaPanel(snap: SwarmSnapshot): void {
   const panel = $('quota-panel');
-  if (state.centerView === 'usage' || state.centerView === 'portfolio' || state.centerView === 'manual') {
+  if (
+    state.centerView === 'usage' ||
+    state.centerView === 'portfolio' ||
+    state.centerView === 'settings' ||
+    state.centerView === 'manual'
+  ) {
     // Dedicated views render their own header / quota strips without clutter.
     panel.classList.add('hidden');
     return;
@@ -663,6 +676,103 @@ function renderManualView(): void {
     el.innerHTML = renderManualTabHtml();
     state.manualRendered = true;
   }
+}
+
+let settingsRequest = 0;
+function renderSettingsView(): void {
+  const el = $('settings-view');
+  if (!el) return;
+  el.innerHTML = renderSettingsTabHtml(state.settings);
+}
+
+async function loadSettingsData(force = false): Promise<void> {
+  const request = ++settingsRequest;
+  if (!state.connected) {
+    const ok = await ensureConnected();
+    if (!ok || request !== settingsRequest) return;
+  }
+  if (!force && state.settings.dirty && state.settings.draft) {
+    renderSettingsView();
+    return;
+  }
+  state.settings.loading = !state.settings.draft;
+  state.settings.error = null;
+  if (state.centerView === 'settings') renderSettingsView();
+
+  const data = await callServer<PolicyApiResponse>('ui_policy', { action: 'get' }, { timeoutMs: 15_000, silent: true });
+  if (request !== settingsRequest) return;
+  state.settings.loading = false;
+  if (data?.policy) {
+    state.settings.data = data;
+    state.settings.draft = clonePolicy(data.policy);
+    state.settings.dirty = false;
+    state.settings.lastFetchedAt = Date.now();
+  } else {
+    state.settings.error = 'No se pudo cargar policy.json desde el servidor MCP.';
+  }
+  if (state.centerView === 'settings') renderSettingsView();
+}
+
+async function saveSettingsData(action: 'save' | 'reset'): Promise<void> {
+  if (!state.settings.draft && action === 'save') return;
+  state.settings.saving = true;
+  state.settings.error = null;
+  renderSettingsView();
+
+  const data = await callServer<PolicyApiResponse>(
+    'ui_policy',
+    action === 'save' ? { action: 'save', policy: state.settings.draft } : { action: 'reset' },
+    { timeoutMs: 15_000 },
+  );
+  state.settings.saving = false;
+  if (data?.policy) {
+    state.settings.data = data;
+    state.settings.draft = clonePolicy(data.policy);
+    state.settings.dirty = false;
+    state.settings.lastFetchedAt = Date.now();
+    showToast(action === 'reset' ? 'Defaults restaurados en policy.json' : 'Política guardada y aplicada en vivo');
+  } else {
+    state.settings.error = 'No se pudieron guardar los cambios.';
+  }
+  renderSettingsView();
+}
+
+function updateSettingsField(path: string, value: string | number): void {
+  const draft = state.settings.draft;
+  if (!draft) return;
+  const parts = path.split('.');
+  if (path === 'defaultBudgetGuard' && (value === 'off' || value === 'warn' || value === 'enforce')) {
+    draft.defaultBudgetGuard = value as BudgetGuardMode;
+  } else if (parts[0] === 'bands' && parts[1]) {
+    const key = parts[1] as keyof typeof draft.bands;
+    const num = typeof value === 'number' ? value : Number(value);
+    if (Number.isFinite(num)) {
+      draft.bands[key] = Math.round(num);
+      if (draft.bands.criticalThresholdPct >= draft.bands.conservationThresholdPct) {
+        if (key === 'criticalThresholdPct') {
+          draft.bands.conservationThresholdPct = Math.min(95, draft.bands.criticalThresholdPct + 1);
+        } else {
+          draft.bands.criticalThresholdPct = Math.max(1, draft.bands.conservationThresholdPct - 1);
+        }
+      }
+    }
+  } else if ((parts[0] === 'normalModels' || parts[0] === 'conservationModels') && parts.length === 4) {
+    const sec = parts[0];
+    const rt = parts[1] as WorkerRuntime;
+    const tier = parts[2] as ModelTier;
+    const field = parts[3] as 'model' | 'effort';
+    if (draft[sec]?.[rt]?.[tier]) {
+      draft[sec][rt][tier][field] = String(value);
+    }
+  } else if (parts[0] === 'crossFamilyModels' && parts.length === 3) {
+    const rt = parts[1] as WorkerRuntime;
+    const field = parts[2] as 'model' | 'effort';
+    if (draft.crossFamilyModels?.[rt]) {
+      draft.crossFamilyModels[rt][field] = String(value);
+    }
+  }
+  state.settings.dirty = true;
+  renderSettingsView();
 }
 
 function captureUsageFocusSelector(root: HTMLElement): string | null {
@@ -2907,9 +3017,11 @@ function renderAll(): void {
 
   const isUsage = state.centerView === 'usage';
   const isPortfolio = state.centerView === 'portfolio';
+  const isSettings = state.centerView === 'settings';
   const isManual = state.centerView === 'manual';
   const enteringUsage = isUsage && $('usage-view').classList.contains('hidden');
   const enteringPortfolio = isPortfolio && $('portfolio-view').classList.contains('hidden');
+  const enteringSettings = isSettings && $('settings-view').classList.contains('hidden');
   $('fleet-search').classList.toggle('hidden', !isFleetOrGraph);
   $('fleet-filter-bar').classList.toggle('hidden', !isFleetOrGraph);
   $('global-graph-bar').classList.toggle('hidden', state.centerView !== 'graph');
@@ -2917,6 +3029,7 @@ function renderAll(): void {
   $('global-graph-view').classList.toggle('hidden', state.centerView !== 'graph');
   $('usage-view').classList.toggle('hidden', !isUsage);
   $('portfolio-view').classList.toggle('hidden', !isPortfolio);
+  $('settings-view').classList.toggle('hidden', !isSettings);
   $('manual-view').classList.toggle('hidden', !isManual);
 
   // Global Approvals Inbox
@@ -2966,6 +3079,10 @@ function renderAll(): void {
     fleetGraph?.setVisible(false);
     for (const r of gridGraphs.values()) r.graph.setVisible(false);
     if (enteringPortfolio) renderPortfolioView();
+  } else if (state.centerView === 'settings') {
+    fleetGraph?.setVisible(false);
+    for (const r of gridGraphs.values()) r.graph.setVisible(false);
+    if (enteringSettings) renderSettingsView();
   } else if (state.centerView === 'manual') {
     fleetGraph?.setVisible(false);
     for (const r of gridGraphs.values()) r.graph.setVisible(false);
@@ -4270,6 +4387,14 @@ function wireEvents(): void {
       });
       return;
     }
+    if (t instanceof HTMLSelectElement && t.dataset.setField) {
+      updateSettingsField(t.dataset.setField, t.value);
+      return;
+    }
+    if (t instanceof HTMLInputElement && t.dataset.setNum) {
+      updateSettingsField(t.dataset.setNum, Number(t.value));
+      return;
+    }
     if (t.id === 'dm-by-group') {
       state.drawerMembersByGroup = (t as HTMLInputElement).checked;
       renderDrawer();
@@ -4410,6 +4535,9 @@ function wireEvents(): void {
       if (state.centerView === 'portfolio' && (!state.portfolio.data || Date.now() - state.portfolio.lastFetchedAt >= 30_000)) {
         void loadPortfolioData(false);
       }
+      if (state.centerView === 'settings' && (!state.settings.draft || (!state.settings.dirty && Date.now() - state.settings.lastFetchedAt >= 30_000))) {
+        void loadSettingsData(false);
+      }
       if (state.centerView === 'graph' && state.graphLayout === 'map') {
         window.requestAnimationFrame(() => {
           syncGraphHudClearance($('fleet-graph-stage'));
@@ -4447,6 +4575,42 @@ function wireEvents(): void {
     if (pfSelectBtn?.dataset.portfolioSelect) {
       state.portfolio.selectedId = pfSelectBtn.dataset.portfolioSelect;
       renderPortfolioView();
+      return;
+    }
+
+    if (target.closest('[data-settings-reload]')) {
+      void loadSettingsData(true);
+      return;
+    }
+    if (target.closest('[data-settings-save]')) {
+      void saveSettingsData('save');
+      return;
+    }
+    if (target.closest('[data-settings-reset]')) {
+      void saveSettingsData('reset');
+      return;
+    }
+    if (target.closest('[data-settings-discard]')) {
+      if (state.settings.data?.policy) {
+        state.settings.draft = clonePolicy(state.settings.data.policy);
+        state.settings.dirty = false;
+        renderSettingsView();
+      }
+      return;
+    }
+    const moveRtBtn = target.closest<HTMLElement>('[data-settings-move-rt]');
+    if (moveRtBtn?.dataset.settingsMoveRt && state.settings.draft) {
+      const rt = moveRtBtn.dataset.settingsMoveRt as WorkerRuntime;
+      const dir = Number(moveRtBtn.dataset.dir ?? 0);
+      const arr = [...state.settings.draft.runtimePriority];
+      const idx = arr.indexOf(rt);
+      const nextIdx = idx + dir;
+      if (idx >= 0 && nextIdx >= 0 && nextIdx < arr.length) {
+        [arr[idx], arr[nextIdx]] = [arr[nextIdx], arr[idx]];
+        state.settings.draft.runtimePriority = arr;
+        state.settings.dirty = true;
+        renderSettingsView();
+      }
       return;
     }
 

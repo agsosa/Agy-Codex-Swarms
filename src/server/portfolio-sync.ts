@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { evaluateQuotaPosture } from './quota-policy.js';
+import { evaluateQuotaPosture, type QuotaPolicyConfig } from './quota-policy.js';
 import type { QuotaSnapshot } from './types.js';
 
 export interface PortfolioFrontManifest {
@@ -354,6 +354,7 @@ export async function loadOrSyncPortfolio(opts?: {
   refresh?: boolean;
   hqDir?: string;
   quota?: QuotaSnapshot | null;
+  policy?: QuotaPolicyConfig;
 }): Promise<PortfolioSyncResult> {
   const hqDir = resolvePortfolioHqDir(opts?.hqDir);
   const manifestPath = join(hqDir, 'PORTFOLIO_MANIFEST.json');
@@ -389,7 +390,7 @@ export async function loadOrSyncPortfolio(opts?: {
   // Always inject live quota snapshot into the returned object (in-memory) if supplied
   const applyLiveQuota = (target: PortfolioManifest) => {
     if (!opts?.quota) return;
-    const posture = evaluateQuotaPosture(opts.quota);
+    const posture = evaluateQuotaPosture(opts.quota, opts.policy);
     const prev = (target.live_quota_snapshot ?? {}) as Record<string, Record<string, unknown>>;
     const next: Record<string, unknown> = { ...prev, observed_at: nowIso };
     for (const rt of ['claude', 'gemini', 'codex'] as const) {

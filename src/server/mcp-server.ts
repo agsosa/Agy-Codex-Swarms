@@ -12,7 +12,11 @@ import { z } from 'zod';
 import { ensureImageThumbnailAsync } from './artifact-media.js';
 import { inferArtifactKind, isReservedChannel } from './board-store.js';
 import { SwarmOrchestrator } from './orchestrator.js';
-import { formatQuotaPostureLines } from './quota-policy.js';
+import {
+  DEFAULT_QUOTA_POLICY,
+  formatQuotaPostureLines,
+  type QuotaPolicyConfig,
+} from './quota-policy.js';
 import { loadOrSyncPortfolio } from './portfolio-sync.js';
 import { assertNoUnknownKeys } from './schema-strict.js';
 import type { BoardMessage, SwarmArtifact, SwarmMember, SwarmSnapshot, WorkerEvent } from './types.js';
@@ -219,7 +223,7 @@ function fmtDurationShort(sec: number | null): string {
   return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
 }
 
-function summarizeQuotaLine(snap: SwarmSnapshot): string | null {
+function summarizeQuotaLine(snap: SwarmSnapshot, policy?: QuotaPolicyConfig): string | null {
   const q = snap.quota;
   if (!q) return null;
   const fmtBucket = (label: string, bucket: typeof q.primary | undefined, planSuffix = ''): string | null => {
@@ -240,7 +244,7 @@ function summarizeQuotaLine(snap: SwarmSnapshot): string | null {
     q.claudeAvailable ? fmtBucket('Claude', q.claude) : null,
   ].filter(Boolean) as string[];
   if (rows.length === 0) return null;
-  const postureLines = formatQuotaPostureLines(q);
+  const postureLines = formatQuotaPostureLines(q, policy);
   return [`Quota — ${rows.join(' || ')}`, ...postureLines].join('\n');
 }
 
@@ -266,7 +270,7 @@ function visibleGroups(sw: NonNullable<SwarmSnapshot['swarm']>, includeKilled = 
   return sw.groups.filter(g => live.has(g.id));
 }
 
-function summarizeSnapshotForModel(snap: SwarmSnapshot, opts: StatusOptions): string {
+function summarizeSnapshotForModel(snap: SwarmSnapshot, opts: StatusOptions, policy?: QuotaPolicyConfig): string {
   const { include_killed: includeKilled, include_other_swarms: fleet, compact } = opts;
   const agy = snap.runtimes?.gemini;
   const claudeBin = snap.runtimes?.claude;
@@ -349,7 +353,7 @@ function summarizeSnapshotForModel(snap: SwarmSnapshot, opts: StatusOptions): st
       `Groups: ${groups.map((g) => `#${g.id}${g.description ? ` (${g.description})` : ''}`).join(', ')}`,
     );
   }
-  const quotaLine = compact ? null : summarizeQuotaLine(snap);
+  const quotaLine = compact ? null : summarizeQuotaLine(snap, policy);
   if (quotaLine) lines.push(quotaLine);
   if (!compact && fleet && snap.storageStats) {
     const kb = Math.round(snap.storageStats.diskBytes / 1024);
@@ -362,14 +366,14 @@ function summarizeSnapshotForModel(snap: SwarmSnapshot, opts: StatusOptions): st
   return lines.join('\n');
 }
 
-function summarizeFleetForModel(snap: SwarmSnapshot): string {
+function summarizeFleetForModel(snap: SwarmSnapshot, policy?: QuotaPolicyConfig): string {
   const activeSwarms = snap.swarms.filter((s) => !s.archived && (s.activeCount > 0 || s.approvalCount > 0));
   const totalWorking = snap.swarms.reduce((acc, s) => acc + s.activeCount, 0);
   const lines = [
     `Agy-Codex-Swarms Command Center (${snap.codex ? `codex ${snap.codex.version}` : 'codex idle'})`,
     `Swarms: ${snap.swarms.length} total (${activeSwarms.length} active) | Working Codex agents: ${totalWorking} | Pending approvals: ${snap.allApprovals.length}`,
   ];
-  const quotaLine = summarizeQuotaLine(snap);
+  const quotaLine = summarizeQuotaLine(snap, policy);
   if (quotaLine) lines.push(quotaLine);
   for (const s of snap.swarms.slice(0, 12)) {
     const conv = s.conversationId ? ` conv=${s.conversationId}` : '';
@@ -976,7 +980,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           swarmId: args.swarm_id ?? null,
           includeSwarmDetail: Boolean(args.swarm_id),
         });
-        return uiSnapshotResult(snap, summarizeFleetForModel(snap));
+        return uiSnapshotResult(snap, summarizeFleetForModel(snap, orchestrator.getQuotaPolicy()));
       } catch (err) {
         return errResult(err);
       }
@@ -1021,7 +1025,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           includeOtherSwarms: Boolean(args.include_other_swarms),
         });
         const summary = [
-          summarizeSnapshotForModel(snap, args),
+          summarizeSnapshotForModel(snap, args, orchestrator.getQuotaPolicy()),
           '',
           `Tip: Include \`${SIDECAR_PILL}\` in your reply to surface a one-click pill that opens this conversation’s Codex Swarm side pane.`,
         ].join('\n');
@@ -1403,7 +1407,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           conversationId: args.conversation_id ?? null,
           includeOtherSwarms: Boolean(args.include_other_swarms),
         });
-        return okJson(summarizeSnapshotForModel(snap, args), compactSnapshotForStatus(snap, args));
+        return okJson(summarizeSnapshotForModel(snap, args, orchestrator.getQuotaPolicy()), compactSnapshotForStatus(snap, args));
       } catch (err) {
         return errResult(err);
       }
@@ -1978,7 +1982,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
         if (args.action === 'refresh_quota') {
           const q = await orchestrator.refreshQuota(true);
           const snap = orchestrator.getSnapshot({ ...scopedSnapshot, swarmId: args.swarm_id ?? null });
-          return okJson(summarizeQuotaLine(snap) || 'Quota telemetry unavailable.', { quota: q });
+          return okJson(summarizeQuotaLine(snap, orchestrator.getQuotaPolicy()) || 'Quota telemetry unavailable.', { quota: q });
         }
 
         if (!args.approval_id) throw new Error('approval_id is required for approval actions');
@@ -2638,8 +2642,58 @@ export function createAgyCodexSwarmsMcpServer(opts: {
         const res = await loadOrSyncPortfolio({
           refresh: Boolean(args.refresh),
           quota: orchestrator.quota.getSnapshot(),
+          policy: orchestrator.getQuotaPolicy(),
         });
         return okJson('ok', res as unknown as Record<string, unknown>, MAX_MCP_UI_RESPONSE_BYTES);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ui_policy',
+    {
+      title: 'UI Routing & Quota Policy Settings',
+      description: 'App-only tool to read, save, or reset persistent quota bands, default budget_guard, and tiered model routing (policy.json).',
+      inputSchema: {
+        action: z.enum(['get', 'save', 'reset']).optional(),
+        policy: z.record(z.unknown()).optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const act = args.action ?? 'get';
+        const policy =
+          act === 'save'
+            ? orchestrator.updateQuotaPolicy(args.policy)
+            : act === 'reset'
+              ? orchestrator.resetQuotaPolicy()
+              : orchestrator.getQuotaPolicy();
+        const availableModels = {
+          codex: orchestrator.codex.getCachedModels().filter((m) => !m.hidden).map((m) => ({
+            id: m.id,
+            displayName: m.displayName,
+            efforts: m.supportedReasoningEfforts,
+          })),
+          gemini: orchestrator.gemini.getCachedModels().filter((m) => !m.hidden).map((m) => ({
+            id: m.id,
+            displayName: m.displayName,
+            efforts: m.supportedReasoningEfforts,
+          })),
+          claude: orchestrator.claude.getCachedModels().filter((m) => !m.hidden).map((m) => ({
+            id: m.id,
+            displayName: m.displayName,
+            efforts: m.supportedReasoningEfforts,
+          })),
+        };
+        return okJson('ok', {
+          policy,
+          defaults: DEFAULT_QUOTA_POLICY,
+          filePath: orchestrator.policy.filePath,
+          availableModels,
+        });
       } catch (err) {
         return errResult(err);
       }
