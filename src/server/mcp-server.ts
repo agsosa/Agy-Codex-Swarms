@@ -2717,11 +2717,16 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           const st = snap.poolStatus[p];
           return `- ${p}: ${st.used}/${st.capacity}${st.holders.length ? ` (${st.holders.join(', ')})` : ''}`;
         });
+        const bg = snap.budgetGuard;
+        const promoSummary =
+          bg.promoEnabled && bg.estimatedCreditsRemainingUsd !== null && bg.safeCreditsSpendableNowUsd !== null
+            ? ` | Promo: ~USD ${bg.estimatedCreditsRemainingUsd.toFixed(2)} rest. (utilizable USD ${bg.safeCreditsSpendableNowUsd.toFixed(2)}${bg.expiresAt ? `, vence ${bg.expiresAt}` : ''})`
+            : '';
         const text = [
           `PC Local [${pc.pressure}]: ${pc.cpuCount} CPUs (load ${pc.load1m}) | RAM ${pc.memUsedGb}/${pc.memTotalGb} GiB (avail ${pc.memAvailableGb} GiB) | Swap ${pc.swapUsedPct}% | Disk ${pc.diskFreeGb} GB free${pc.gpu ? ` | GPU ${pc.gpu.name} ${pc.gpu.memoryUsedMb}/${pc.gpu.memoryTotalMb} MiB (${pc.gpu.utilizationPct}%)` : ''}`,
           `GCP CPU (${cl.gcpCpu.name}): ${cl.gcpCpu.status} (${cl.gcpCpu.vcpu ?? '?'} vCPU, ${cl.gcpCpu.zone ?? '?'}, $${cl.gcpCpu.rateUsdPerHour ?? '?'}/h) | requesters: ${cl.gcpCpu.activeRequesters.join(', ') || 'none'}`,
           `GCP GPU (${cl.gcpGpu.name}): ${cl.gcpGpu.status} (L4, ${cl.gcpGpu.zone ?? '?'}, $${cl.gcpGpu.rateUsdPerHour ?? '?'}/h)`,
-          `Cloud Budget (${cl.monthlyMonthKey}): USD ${cl.monthlySpendUsd} / USD ${snap.config.cloudBudget.monthlyCapUsd} (hard stop $${snap.config.cloudBudget.hardStopUsd}, credits-only) | VPS: ${cl.vps.paused ? 'paused' : 'ready'}`,
+          `Cloud Budget (${cl.monthlyMonthKey}): USD ${cl.monthlySpendUsd.toFixed(2)} / USD ${snap.config.cloudBudget.monthlyCapUsd} (hard stop ef. $${bg.effectiveMonthlyHardStopUsd.toFixed(2)}, credits-only)${promoSummary} | VPS: ${cl.vps.paused ? 'paused' : 'ready'}`,
           'Global Lease Pools:',
           ...poolLines,
         ].join('\n');

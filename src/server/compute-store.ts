@@ -52,6 +52,31 @@ export interface CloudBudgetPolicy {
   gcpSharedLanes: number;
   /** Auto-shutdown idle window (minutes) for on-demand GPU L4. */
   gpuIdleStopMins: number;
+  /** Verified remaining promotional credit balance in GCP Billing (0 = disabled). */
+  promoCreditsRemainingUsd: number;
+  /** Cumulative gcp/use/* spend at the moment promoCreditsRemainingUsd was observed. */
+  promoCreditsBaselineSpendUsd: number;
+  /** Safety cushion (USD) kept untouched to absorb billing lag / egress variance. */
+  promoCreditsSafetyBufferUsd: number;
+  /** Promotional credit expiration date (YYYY-MM-DD), empty if none. */
+  promoCreditsExpiresAt: string;
+  /** Date when promoCreditsRemainingUsd was last verified (YYYY-MM-DD). */
+  promoCreditsObservedAt: string;
+}
+
+export interface CloudBudgetGuardStatus {
+  monthlySpendUsd: number;
+  monthlyCapUsd: number;
+  monthlyHardStopUsd: number;
+  cumulativeSpendUsd: number;
+  promoEnabled: boolean;
+  estimatedCreditsRemainingUsd: number | null;
+  safeCreditsSpendableNowUsd: number | null;
+  effectiveMonthlyHardStopUsd: number;
+  expiresAt: string | null;
+  expired: boolean;
+  blocked: boolean;
+  blockReason: string | null;
 }
 
 export interface ProjectComputeAllocation {
@@ -140,6 +165,7 @@ export interface LiveCloudTelemetry {
     ramGb: number;
   };
   monthlySpendUsd: number;
+  cumulativeSpendUsd: number;
   monthlyMonthKey: string;
   spendByRequester: Record<string, number>;
   externalQueues: {
@@ -170,6 +196,7 @@ export interface ComputeSnapshot {
   capturedAt: string;
   localPc: LiveLocalPcTelemetry;
   cloud: LiveCloudTelemetry;
+  budgetGuard: CloudBudgetGuardStatus;
   leases: GlobalComputeLease[];
   poolStatus: Record<LeasePoolName, { used: number; capacity: number; holders: string[] }>;
 }
@@ -201,6 +228,11 @@ export const DEFAULT_COMPUTE_CONFIG: ComputeConfig = {
     criticalPct: 80,
     gcpSharedLanes: 4,
     gpuIdleStopMins: 20,
+    promoCreditsRemainingUsd: 0,
+    promoCreditsBaselineSpendUsd: 0,
+    promoCreditsSafetyBufferUsd: 10,
+    promoCreditsExpiresAt: '',
+    promoCreditsObservedAt: '',
   },
   projects: [
     {
@@ -293,6 +325,19 @@ function clampNum(raw: unknown, fallback: number, min: number, max: number): num
   const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() ? Number(raw) : NaN;
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function clampUsd(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() ? Number(raw) : NaN;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, round2(n)));
+}
+
+function sanitizeIsoDate(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : fallback;
 }
 
 function cloneDefaultConfig(): ComputeConfig {
@@ -388,6 +433,11 @@ export function normalizeComputeConfig(raw?: unknown, base: ComputeConfig = DEFA
       criticalPct,
       gcpSharedLanes: clampNum(cbRaw.gcpSharedLanes, base.cloudBudget.gcpSharedLanes, 1, 16),
       gpuIdleStopMins: clampNum(cbRaw.gpuIdleStopMins, base.cloudBudget.gpuIdleStopMins, 5, 180),
+      promoCreditsRemainingUsd: clampUsd(cbRaw.promoCreditsRemainingUsd, base.cloudBudget.promoCreditsRemainingUsd, 0, 50000),
+      promoCreditsBaselineSpendUsd: clampUsd(cbRaw.promoCreditsBaselineSpendUsd, base.cloudBudget.promoCreditsBaselineSpendUsd, 0, 50000),
+      promoCreditsSafetyBufferUsd: clampUsd(cbRaw.promoCreditsSafetyBufferUsd, base.cloudBudget.promoCreditsSafetyBufferUsd, 0, 1000),
+      promoCreditsExpiresAt: sanitizeIsoDate(cbRaw.promoCreditsExpiresAt, base.cloudBudget.promoCreditsExpiresAt),
+      promoCreditsObservedAt: sanitizeIsoDate(cbRaw.promoCreditsObservedAt, base.cloudBudget.promoCreditsObservedAt),
     },
     projects,
     ...(typeof obj.updatedAt === 'string' && obj.updatedAt
@@ -586,16 +636,9 @@ function readGcpNode(dir: string, name: string, kind: 'cpu' | 'gpu', nowMs: numb
   };
 }
 
-function parseMonthlyUse(gcpDir: string, now = new Date()): {
-  monthKey: string;
-  totalUsd: number;
-  byRequester: Record<string, number>;
-} {
-  const monthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  const usePath = join(gcpDir, 'use', monthKey);
+function parseUseFile(usePath: string): { totalUsd: number; byRequester: Record<string, number> } {
   const byRequester: Record<string, number> = {};
   let totalUsd = 0;
-
   try {
     if (existsSync(usePath)) {
       const lines = readFileSync(usePath, 'utf8').split(/\r?\n/);
@@ -620,8 +663,91 @@ function parseMonthlyUse(gcpDir: string, now = new Date()): {
   } catch {
     // Non-fatal
   }
+  return { totalUsd: round2(totalUsd), byRequester };
+}
 
-  return { monthKey, totalUsd: round2(totalUsd), byRequester };
+function parseMonthlyUse(gcpDir: string, now = new Date()): {
+  monthKey: string;
+  totalUsd: number;
+  cumulativeUsd: number;
+  byRequester: Record<string, number>;
+} {
+  const monthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const useDir = join(gcpDir, 'use');
+  const current = parseUseFile(join(useDir, monthKey));
+  let cumulativeUsd = current.totalUsd;
+
+  try {
+    if (existsSync(useDir)) {
+      cumulativeUsd = 0;
+      for (const name of readdirSync(useDir)) {
+        if (!/^\d{4}-\d{2}$/.test(name)) continue;
+        cumulativeUsd += name === monthKey ? current.totalUsd : parseUseFile(join(useDir, name)).totalUsd;
+      }
+    }
+  } catch {
+    cumulativeUsd = current.totalUsd;
+  }
+
+  return {
+    monthKey,
+    totalUsd: current.totalUsd,
+    cumulativeUsd: round2(cumulativeUsd),
+    byRequester: current.byRequester,
+  };
+}
+
+export function evaluateCloudBudgetGuard(
+  cloud: LiveCloudTelemetry,
+  budget: CloudBudgetPolicy,
+  nowMs = Date.now(),
+): CloudBudgetGuardStatus {
+  const promoEnabled = budget.creditsOnly && budget.promoCreditsRemainingUsd > 0;
+  let estimatedCreditsRemainingUsd: number | null = null;
+  let safeCreditsSpendableNowUsd: number | null = null;
+  let effectiveMonthlyHardStopUsd = budget.hardStopUsd;
+  let expired = false;
+  let blockReason: string | null = null;
+  const expiresAt = budget.promoCreditsExpiresAt || null;
+
+  if (promoEnabled) {
+    const spendSinceSnapshot = Math.max(0, round2(cloud.cumulativeSpendUsd - budget.promoCreditsBaselineSpendUsd));
+    estimatedCreditsRemainingUsd = Math.max(0, round2(budget.promoCreditsRemainingUsd - spendSinceSnapshot));
+    safeCreditsSpendableNowUsd = Math.max(0, round2(estimatedCreditsRemainingUsd - budget.promoCreditsSafetyBufferUsd));
+    effectiveMonthlyHardStopUsd = round2(
+      Math.min(budget.hardStopUsd, round2(cloud.monthlySpendUsd + safeCreditsSpendableNowUsd)),
+    );
+
+    if (expiresAt) {
+      const expMs = Date.parse(`${expiresAt}T23:59:59Z`);
+      if (Number.isFinite(expMs) && nowMs > expMs) {
+        expired = true;
+        blockReason = `Créditos promocionales vencidos el ${expiresAt} (política solo créditos / USD 0 bolsillo).`;
+      }
+    }
+    if (!blockReason && safeCreditsSpendableNowUsd <= 0) {
+      blockReason = `Créditos promocionales en colchón de seguridad: quedan ~USD ${estimatedCreditsRemainingUsd.toFixed(2)} (colchón USD ${budget.promoCreditsSafetyBufferUsd.toFixed(2)}; vencen ${expiresAt ?? 'sin fecha'}).`;
+    }
+  }
+
+  if (!blockReason && cloud.monthlySpendUsd >= effectiveMonthlyHardStopUsd) {
+    blockReason = `Tope cloud alcanzado: USD ${cloud.monthlySpendUsd.toFixed(2)} >= hard stop efectivo USD ${effectiveMonthlyHardStopUsd.toFixed(2)} (límite mensual USD ${budget.monthlyCapUsd} solo créditos).`;
+  }
+
+  return {
+    monthlySpendUsd: cloud.monthlySpendUsd,
+    monthlyCapUsd: budget.monthlyCapUsd,
+    monthlyHardStopUsd: budget.hardStopUsd,
+    cumulativeSpendUsd: cloud.cumulativeSpendUsd,
+    promoEnabled,
+    estimatedCreditsRemainingUsd,
+    safeCreditsSpendableNowUsd,
+    effectiveMonthlyHardStopUsd,
+    expiresAt,
+    expired,
+    blocked: Boolean(blockReason),
+    blockReason,
+  };
 }
 
 function countLiveQueueFiles(dir: string): number {
@@ -675,6 +801,7 @@ export function readLiveCloudTelemetry(opts?: {
       ramGb: 3.5,
     },
     monthlySpendUsd: usage.totalUsd,
+    cumulativeSpendUsd: usage.cumulativeUsd,
     monthlyMonthKey: usage.monthKey,
     spendByRequester: usage.byRequester,
     externalQueues: {
@@ -808,10 +935,11 @@ export class ComputeStore {
         };
       }
       const cloud = readLiveCloudTelemetry(this.telemetryOpts);
-      if (cloud.monthlySpendUsd >= cfg.cloudBudget.hardStopUsd) {
+      const guard = evaluateCloudBudgetGuard(cloud, cfg.cloudBudget);
+      if (guard.blocked) {
         return {
           acquired: false,
-          reason: `Tope cloud alcanzado: USD ${cloud.monthlySpendUsd} >= hard stop USD ${cfg.cloudBudget.hardStopUsd} (límite USD ${cfg.cloudBudget.monthlyCapUsd} solo créditos).`,
+          reason: guard.blockReason ?? `Tope cloud alcanzado: USD ${cloud.monthlySpendUsd} >= hard stop USD ${guard.effectiveMonthlyHardStopUsd}.`,
           activeHolders: [],
         };
       }
@@ -878,19 +1006,32 @@ export class ComputeStore {
       cap: this.poolCapacity(pool, cfg),
     });
 
+    const budgetGuard = evaluateCloudBudgetGuard(cloud, cfg.cloudBudget);
     const budgetRatioPct =
       cfg.cloudBudget.monthlyCapUsd > 0 ? (cloud.monthlySpendUsd / cfg.cloudBudget.monthlyCapUsd) * 100 : 0;
-    const budgetBlocked = cloud.monthlySpendUsd >= cfg.cloudBudget.hardStopUsd;
+    const budgetBlocked = budgetGuard.blocked;
     const cloudClosedForProject =
       Boolean(proj?.cloudPaused) || (projectId === 'brielu' && cloud.externalQueues.brieluCloudClosed);
 
-    if (budgetRatioPct >= cfg.cloudBudget.criticalPct) {
+    if (budgetGuard.blocked && budgetGuard.blockReason) {
+      warnings.push(budgetGuard.blockReason);
+    } else if (budgetRatioPct >= cfg.cloudBudget.criticalPct) {
       warnings.push(
         `Presupuesto cloud en zona crítica: USD ${cloud.monthlySpendUsd} / USD ${cfg.cloudBudget.monthlyCapUsd} (${Math.round(budgetRatioPct)}%).`,
       );
     } else if (budgetRatioPct >= cfg.cloudBudget.warnPct) {
       warnings.push(
         `Presupuesto cloud en alerta: USD ${cloud.monthlySpendUsd} / USD ${cfg.cloudBudget.monthlyCapUsd} (${Math.round(budgetRatioPct)}%).`,
+      );
+    }
+    if (
+      budgetGuard.promoEnabled &&
+      !budgetGuard.blocked &&
+      budgetGuard.safeCreditsSpendableNowUsd !== null &&
+      budgetGuard.safeCreditsSpendableNowUsd <= 30
+    ) {
+      warnings.push(
+        `Saldo promocional bajo: ~USD ${budgetGuard.estimatedCreditsRemainingUsd?.toFixed(2)} restantes (utilizable seguro: USD ${budgetGuard.safeCreditsSpendableNowUsd.toFixed(2)} antes del colchón).`,
       );
     }
     if (localPc.pressure !== 'healthy') {
@@ -941,7 +1082,7 @@ export class ComputeStore {
         pool: 'local-gpu',
         allowed: uLocal.used < uLocal.cap,
         reason: budgetBlocked
-          ? `Tope cloud alcanzado (USD ${cloud.monthlySpendUsd}/${cfg.cloudBudget.hardStopUsd}) — fallback a GPU local por fila.`
+          ? `${budgetGuard.blockReason ?? `Tope cloud alcanzado (USD ${cloud.monthlySpendUsd}/${budgetGuard.effectiveMonthlyHardStopUsd})`} — fallback a GPU local por fila.`
           : `GPU L4 no habilitada o cloud pausado para ${projectId} — usar GPU local (GTX 1060) con lease exclusivo.`,
         warnings,
         suggestedPrefix: prefixFor('local', 'local-gpu'),
@@ -1039,6 +1180,7 @@ export class ComputeStore {
     const config = this.getConfig();
     const localPc = readLiveLocalPcTelemetry(config.localPc);
     const cloud = readLiveCloudTelemetry(this.telemetryOpts);
+    const budgetGuard = evaluateCloudBudgetGuard(cloud, config.cloudBudget);
     const leases = this.listLeases();
     const poolStatus = {} as ComputeSnapshot['poolStatus'];
     for (const pool of ALL_LEASE_POOLS) {
@@ -1057,6 +1199,7 @@ export class ComputeStore {
       capturedAt: new Date().toISOString(),
       localPc,
       cloud,
+      budgetGuard,
       leases,
       poolStatus,
     };

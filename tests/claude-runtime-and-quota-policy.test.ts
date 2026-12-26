@@ -20,7 +20,7 @@ import {
 } from '../src/server/quota-policy.js';
 import { loadOrSyncPortfolio } from '../src/server/portfolio-sync.js';
 import { PolicyStore } from '../src/server/policy-store.js';
-import { ComputeStore } from '../src/server/compute-store.js';
+import { ComputeStore, evaluateCloudBudgetGuard } from '../src/server/compute-store.js';
 import { buildExecutionPlan, parseCcRunArgs } from '../src/server/cc-run-cli.js';
 import { SwarmOrchestrator } from '../src/server/orchestrator.js';
 import { QuotaTracker } from '../src/server/quota-tracker.js';
@@ -1077,6 +1077,52 @@ test('ComputeStore manages compute.json, reads live GCP state/spend, enforces gl
     // Reload from disk to prove persistence
     const reloaded = new ComputeStore(join(dir, 'data'), { gcpDir });
     assert.equal(reloaded.getConfig().projects.find((p) => p.id === 'bay9')?.cloudPaused, true);
+
+    // 5) Real promo-credit balance guard tightens effective hard stop across months & blocks at buffer or expiration
+    reloaded.updateConfig({
+      projects: reloaded.getConfig().projects.map((p) => (p.id === 'bay9' ? { ...p, cloudPaused: false } : p)),
+      cloudBudget: {
+        monthlyCapUsd: 200,
+        hardStopUsd: 190,
+        creditsOnly: true,
+        promoCreditsRemainingUsd: 253.24,
+        promoCreditsBaselineSpendUsd: 50,
+        promoCreditsSafetyBufferUsd: 13.24,
+        promoCreditsExpiresAt: '2027-03-11',
+        promoCreditsObservedAt: '2026-12-26',
+      },
+    });
+    const snapNow = reloaded.getSnapshot();
+    assert.equal(snapNow.budgetGuard.promoEnabled, true);
+    assert.equal(snapNow.budgetGuard.estimatedCreditsRemainingUsd, 253.24);
+    assert.equal(snapNow.budgetGuard.safeCreditsSpendableNowUsd, 240);
+    assert.equal(snapNow.budgetGuard.effectiveMonthlyHardStopUsd, 190);
+    assert.equal(snapNow.budgetGuard.blocked, false);
+
+    // Simulate another month having spent USD 210 cumulative since baseline -> only 43.24 left -> safe spendable = 30 -> effective hard stop tightens to 80 (50 + 30)
+    writeFileSync(join(useDir, '2027-01'), '12600 10T10:00 aethelion 1.00\n'); // 210 USD
+    const snapTight = reloaded.getSnapshot();
+    assert.equal(snapTight.cloud.cumulativeSpendUsd, 260);
+    assert.equal(snapTight.budgetGuard.estimatedCreditsRemainingUsd, 43.24);
+    assert.equal(snapTight.budgetGuard.safeCreditsSpendableNowUsd, 30);
+    assert.equal(snapTight.budgetGuard.effectiveMonthlyHardStopUsd, 80);
+    assert.equal(snapTight.budgetGuard.blocked, false);
+
+    // Simulate another USD 30 spent -> hits safety buffer (13.24 left, 0 spendable) -> blocks cloud leases!
+    writeFileSync(join(useDir, '2027-02'), '1800 05T10:00 brielu 1.00\n'); // 30 USD
+    const blockedLease = reloaded.acquireLease({ pool: 'gcp-cpu', project: 'bay9', holder: 'over-credit', tool: 'cli' });
+    assert.equal(blockedLease.acquired, false);
+    assert.ok(blockedLease.reason?.includes('Créditos promocionales'));
+
+    // Expiration date guard blocks even if credits remain
+    const expiredGuard = evaluateCloudBudgetGuard(
+      snapNow.cloud,
+      reloaded.getConfig().cloudBudget,
+      Date.parse('2027-03-12T00:00:01Z'),
+    );
+    assert.equal(expiredGuard.expired, true);
+    assert.equal(expiredGuard.blocked, true);
+    assert.ok(expiredGuard.blockReason?.includes('vencidos'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

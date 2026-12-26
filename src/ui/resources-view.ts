@@ -106,11 +106,12 @@ export function renderResourcesTabHtml(s: ResourcesViewState): string {
   const cpuBadge = nodeBadge(cl.gcpCpu.status);
   const gpuBadge = nodeBadge(cl.gcpGpu.status);
 
+  const bg = snap.budgetGuard;
   const budgetPct = cfg.cloudBudget.monthlyCapUsd > 0
     ? Math.min(100, Math.round((cl.monthlySpendUsd / cfg.cloudBudget.monthlyCapUsd) * 1000) / 10)
     : 0;
   const budgetTone =
-    cl.monthlySpendUsd >= cfg.cloudBudget.hardStopUsd || budgetPct >= cfg.cloudBudget.criticalPct
+    bg.blocked || cl.monthlySpendUsd >= bg.effectiveMonthlyHardStopUsd || budgetPct >= cfg.cloudBudget.criticalPct
       ? 'is-crit'
       : budgetPct >= cfg.cloudBudget.warnPct
         ? 'is-cons'
@@ -305,9 +306,16 @@ cc-lease status`;
           </div>
           <div class="res-meter-row text-xs mono">
             <span>USD ${cl.monthlySpendUsd.toFixed(2)} / USD ${cfg.cloudBudget.monthlyCapUsd}</span>
-            <span>hard stop $${cfg.cloudBudget.hardStopUsd}</span>
+            <span>hard stop ef. $${bg.effectiveMonthlyHardStopUsd.toFixed(2)}</span>
           </div>
           <div class="res-bar"><div class="res-bar-fill ${budgetTone}" style="width:${budgetPct}%;"></div></div>
+          ${
+            bg.promoEnabled && bg.estimatedCreditsRemainingUsd !== null && bg.safeCreditsSpendableNowUsd !== null
+              ? `<div class="text-xs mono muted" style="margin-top:5px;">
+                  Créditos reales: <strong>~$${bg.estimatedCreditsRemainingUsd.toFixed(2)}</strong> rest. (utilizable $${bg.safeCreditsSpendableNowUsd.toFixed(2)} · colchón $${cfg.cloudBudget.promoCreditsSafetyBufferUsd.toFixed(2)}${bg.expiresAt ? ` · vence ${esc(bg.expiresAt)}` : ''})
+                </div>`
+              : ''
+          }
           <div class="pf-front-metrics mono text-xs" style="margin-top:6px;">
             <span class="pf-metric is-warn">${cfg.cloudBudget.creditsOnly ? 'Solo créditos ($0 bolsillo)' : 'Créditos + billing'}</span>
             <span class="pf-metric${cl.vps.paused ? ' is-warn' : ''}">VPS: ${cl.vps.paused ? 'pausado' : `${cl.vps.vcpu}c / ${cl.vps.ramGb}G`}</span>
@@ -396,8 +404,16 @@ cc-lease status`;
               <input class="input set-num-input mono" type="number" min="20" max="2000" value="${cfg.cloudBudget.monthlyCapUsd}" data-res-num="cloudBudget.monthlyCapUsd" />
             </label>
             <label class="set-num-item">
-              <span class="text-xs"><strong>Hard stop (USD)</strong></span>
+              <span class="text-xs"><strong>Hard stop mes (USD)</strong></span>
               <input class="input set-num-input mono" type="number" min="10" max="2000" value="${cfg.cloudBudget.hardStopUsd}" data-res-num="cloudBudget.hardStopUsd" />
+            </label>
+            <label class="set-num-item">
+              <span class="text-xs"><strong>Créditos rest. (USD)</strong></span>
+              <input class="input set-num-input mono" type="number" min="0" max="50000" step="0.01" value="${cfg.cloudBudget.promoCreditsRemainingUsd}" data-res-num="cloudBudget.promoCreditsRemainingUsd" title="Saldo promocional real reportado por Google Billing (0 = sin tope acumulado)" />
+            </label>
+            <label class="set-num-item">
+              <span class="text-xs"><strong>Colchón seg. (USD)</strong></span>
+              <input class="input set-num-input mono" type="number" min="0" max="1000" step="0.01" value="${cfg.cloudBudget.promoCreditsSafetyBufferUsd}" data-res-num="cloudBudget.promoCreditsSafetyBufferUsd" title="Reserva de seguridad para no pasar nunca a gasto de bolsillo" />
             </label>
             <label class="set-num-item">
               <span class="text-xs"><strong>Alerta (% tope)</strong></span>

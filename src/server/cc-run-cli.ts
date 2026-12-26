@@ -385,6 +385,7 @@ async function acquireWithWait(
     if (
       Date.now() >= deadline ||
       res.reason?.includes('Tope cloud') ||
+      res.reason?.includes('Créditos promocionales') ||
       res.reason?.includes('pausado') ||
       res.reason?.includes('no tiene habilitado')
     ) {

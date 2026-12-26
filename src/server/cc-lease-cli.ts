@@ -81,7 +81,13 @@ async function acquireWithWait(
   while (true) {
     const res = store.acquireLease(opts);
     if (res.acquired && res.lease) return res;
-    if (Date.now() >= deadline || res.reason?.includes('Tope cloud') || res.reason?.includes('pausado') || res.reason?.includes('no tiene habilitado')) {
+    if (
+      Date.now() >= deadline ||
+      res.reason?.includes('Tope cloud') ||
+      res.reason?.includes('Créditos promocionales') ||
+      res.reason?.includes('pausado') ||
+      res.reason?.includes('no tiene habilitado')
+    ) {
       return res;
     }
     if (!notified) {
@@ -118,8 +124,13 @@ async function main() {
     console.log(
       `GCP GPU (${cl.gcpGpu.name}): ${cl.gcpGpu.status} (L4, ${cl.gcpGpu.zone ?? '?'}, $${cl.gcpGpu.rateUsdPerHour ?? '?'}/h) | requesters: ${cl.gcpGpu.activeRequesters.join(', ') || 'none'}`,
     );
+    const bg = snap.budgetGuard;
+    const promoPart =
+      bg.promoEnabled && bg.estimatedCreditsRemainingUsd !== null && bg.safeCreditsSpendableNowUsd !== null
+        ? ` | Promo: ~USD ${bg.estimatedCreditsRemainingUsd.toFixed(2)} rest. (utilizable USD ${bg.safeCreditsSpendableNowUsd.toFixed(2)}, colchón $${snap.config.cloudBudget.promoCreditsSafetyBufferUsd.toFixed(2)}${bg.expiresAt ? `, vence ${bg.expiresAt}` : ''})`
+        : '';
     console.log(
-      `Cloud Budget (${cl.monthlyMonthKey}): USD ${cl.monthlySpendUsd} / USD ${snap.config.cloudBudget.monthlyCapUsd} (hard stop $${snap.config.cloudBudget.hardStopUsd}, credits-only) | VPS: ${cl.vps.paused ? `paused (${cl.vps.pauseReason})` : 'ready'}`,
+      `Cloud Budget (${cl.monthlyMonthKey}): USD ${cl.monthlySpendUsd.toFixed(2)} / USD ${snap.config.cloudBudget.monthlyCapUsd} (hard stop ef. $${bg.effectiveMonthlyHardStopUsd.toFixed(2)}, credits-only)${promoPart} | VPS: ${cl.vps.paused ? `paused (${cl.vps.pauseReason})` : 'ready'}`,
     );
     console.log('Global Pools:');
     for (const pool of ALL_LEASE_POOLS) {

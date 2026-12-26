@@ -865,8 +865,23 @@ function updateResourcesField(kind: 'num' | 'proj' | 'projBool', path: string, v
       const k = parts[1] as keyof typeof draft.localPc;
       draft.localPc[k] = Math.round(num);
     } else if (parts[0] === 'cloudBudget') {
-      const k = parts[1] as keyof typeof draft.cloudBudget;
-      if (k !== 'creditsOnly') draft.cloudBudget[k] = Math.round(num);
+      const k = parts[1];
+      if (
+        k === 'promoCreditsRemainingUsd' ||
+        k === 'promoCreditsBaselineSpendUsd' ||
+        k === 'promoCreditsSafetyBufferUsd'
+      ) {
+        draft.cloudBudget[k] = Math.round(num * 100) / 100;
+      } else if (
+        k === 'monthlyCapUsd' ||
+        k === 'hardStopUsd' ||
+        k === 'warnPct' ||
+        k === 'criticalPct' ||
+        k === 'gcpSharedLanes' ||
+        k === 'gpuIdleStopMins'
+      ) {
+        draft.cloudBudget[k] = Math.round(num);
+      }
     }
   } else if ((kind === 'proj' || kind === 'projBool') && parts.length === 2) {
     const idx = Number(parts[0]);
