@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicTempPath } from './data-paths.js';
 import {
@@ -6,6 +6,20 @@ import {
   normalizeQuotaPolicy,
   type QuotaPolicyConfig,
 } from './quota-policy.js';
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sanitizePolicyPatch(raw: unknown): Record<string, unknown> {
+  if (!isPlainObject(raw)) return {};
+  const out: Record<string, unknown> = { ...raw };
+  if ('bands' in out && !isPlainObject(out.bands)) delete out.bands;
+  if ('normalModels' in out && !isPlainObject(out.normalModels)) delete out.normalModels;
+  if ('conservationModels' in out && !isPlainObject(out.conservationModels)) delete out.conservationModels;
+  if ('crossFamilyModels' in out && !isPlainObject(out.crossFamilyModels)) delete out.crossFamilyModels;
+  return out;
+}
 
 export class PolicyStore {
   readonly filePath: string;
@@ -25,7 +39,7 @@ export class PolicyStore {
 
   update(patch: unknown): QuotaPolicyConfig {
     const base = this.get();
-    const merged = normalizeQuotaPolicy(patch, base);
+    const merged = normalizeQuotaPolicy(sanitizePolicyPatch(patch), base);
     merged.updatedAt = new Date().toISOString();
     this.save(merged);
     return this.cached;
@@ -40,7 +54,13 @@ export class PolicyStore {
 
   private reloadIfChanged(): void {
     try {
-      if (!existsSync(this.filePath)) return;
+      if (!existsSync(this.filePath)) {
+        if (this.lastMtimeMs !== 0) {
+          this.cached = normalizeQuotaPolicy(undefined, DEFAULT_QUOTA_POLICY);
+          this.lastMtimeMs = 0;
+        }
+        return;
+      }
       const st = statSync(this.filePath);
       if (st.mtimeMs !== this.lastMtimeMs) {
         this.reloadFromDisk();
@@ -58,8 +78,17 @@ export class PolicyStore {
         return;
       }
       const st = statSync(this.filePath);
-      const parsed = JSON.parse(readFileSync(this.filePath, 'utf8'));
-      this.cached = normalizeQuotaPolicy(parsed, DEFAULT_QUOTA_POLICY);
+      const rawText = readFileSync(this.filePath, 'utf8');
+      if (!rawText.trim()) {
+        this.cached = normalizeQuotaPolicy(undefined, DEFAULT_QUOTA_POLICY);
+        return;
+      }
+      const parsed: unknown = JSON.parse(rawText);
+      if (!isPlainObject(parsed)) {
+        this.cached = normalizeQuotaPolicy(undefined, DEFAULT_QUOTA_POLICY);
+        return;
+      }
+      this.cached = normalizeQuotaPolicy(sanitizePolicyPatch(parsed), DEFAULT_QUOTA_POLICY);
       this.lastMtimeMs = st.mtimeMs;
     } catch {
       // Fall back to safe defaults if file is malformed
@@ -70,8 +99,17 @@ export class PolicyStore {
   private save(policy: QuotaPolicyConfig): void {
     mkdirSync(dirname(this.filePath), { recursive: true });
     const tmp = atomicTempPath(this.filePath);
-    writeFileSync(tmp, JSON.stringify(policy, null, 2) + '\n', 'utf8');
-    renameSync(tmp, this.filePath);
+    try {
+      writeFileSync(tmp, JSON.stringify(policy, null, 2) + '\n', 'utf8');
+      renameSync(tmp, this.filePath);
+    } catch (err) {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        // ignore cleanup failure
+      }
+      throw err;
+    }
     this.cached = policy;
     try {
       this.lastMtimeMs = statSync(this.filePath).mtimeMs;

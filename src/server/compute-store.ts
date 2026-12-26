@@ -13,6 +13,7 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { cpus, freemem, homedir, loadavg, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -367,11 +368,29 @@ function clampUsd(raw: unknown, fallback: number, min: number, max: number): num
   return Math.max(min, Math.min(max, round2(n)));
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 function sanitizeIsoDate(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string') return fallback;
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : fallback;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!m) return fallback;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return fallback;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return fallback;
+  }
+  return trimmed;
 }
 
 function cloneDefaultConfig(): ComputeConfig {
@@ -385,9 +404,9 @@ function sanitizeTarget(raw: unknown, fallback: ComputeTarget): ComputeTarget {
 }
 
 export function normalizeComputeConfig(raw?: unknown, base: ComputeConfig = DEFAULT_COMPUTE_CONFIG): ComputeConfig {
-  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  const lpRaw = obj.localPc && typeof obj.localPc === 'object' ? (obj.localPc as Record<string, unknown>) : {};
-  const cbRaw = obj.cloudBudget && typeof obj.cloudBudget === 'object' ? (obj.cloudBudget as Record<string, unknown>) : {};
+  const obj = isPlainObject(raw) ? raw : {};
+  const lpRaw = isPlainObject(obj.localPc) ? obj.localPc : {};
+  const cbRaw = isPlainObject(obj.cloudBudget) ? obj.cloudBudget : {};
 
   const monthlyCapUsd = clampNum(cbRaw.monthlyCapUsd, base.cloudBudget.monthlyCapUsd, 10, 5000);
   const hardStopUsd = Math.min(monthlyCapUsd, clampNum(cbRaw.hardStopUsd, base.cloudBudget.hardStopUsd, 5, monthlyCapUsd));
@@ -737,20 +756,40 @@ export function evaluateCloudBudgetGuard(
   budget: CloudBudgetPolicy,
   nowMs = Date.now(),
 ): CloudBudgetGuardStatus {
-  const promoEnabled = budget.creditsOnly && budget.promoCreditsRemainingUsd > 0;
+  const monthlySpendUsd = Number.isFinite(cloud.monthlySpendUsd) ? Math.max(0, round2(cloud.monthlySpendUsd)) : 0;
+  const cumulativeSpendUsd = Number.isFinite(cloud.cumulativeSpendUsd)
+    ? Math.max(0, round2(cloud.cumulativeSpendUsd))
+    : monthlySpendUsd;
+  const monthlyCapUsd = Number.isFinite(budget.monthlyCapUsd) && budget.monthlyCapUsd > 0 ? budget.monthlyCapUsd : 200;
+  const monthlyHardStopUsd = Math.min(
+    monthlyCapUsd,
+    Number.isFinite(budget.hardStopUsd) && budget.hardStopUsd > 0 ? budget.hardStopUsd : monthlyCapUsd,
+  );
+  const promoRemaining = Number.isFinite(budget.promoCreditsRemainingUsd)
+    ? Math.max(0, round2(budget.promoCreditsRemainingUsd))
+    : 0;
+  const promoBaseline = Number.isFinite(budget.promoCreditsBaselineSpendUsd)
+    ? Math.max(0, round2(budget.promoCreditsBaselineSpendUsd))
+    : 0;
+  const promoBuffer = Number.isFinite(budget.promoCreditsSafetyBufferUsd)
+    ? Math.max(0, round2(budget.promoCreditsSafetyBufferUsd))
+    : 0;
+
+  const promoEnabled = Boolean(budget.creditsOnly) && promoRemaining > 0;
   let estimatedCreditsRemainingUsd: number | null = null;
   let safeCreditsSpendableNowUsd: number | null = null;
-  let effectiveMonthlyHardStopUsd = budget.hardStopUsd;
+  let effectiveMonthlyHardStopUsd = monthlyHardStopUsd;
   let expired = false;
   let blockReason: string | null = null;
-  const expiresAt = budget.promoCreditsExpiresAt || null;
+  const validExpiresAt = sanitizeIsoDate(budget.promoCreditsExpiresAt, '');
+  const expiresAt = validExpiresAt || null;
 
   if (promoEnabled) {
-    const spendSinceSnapshot = Math.max(0, round2(cloud.cumulativeSpendUsd - budget.promoCreditsBaselineSpendUsd));
-    estimatedCreditsRemainingUsd = Math.max(0, round2(budget.promoCreditsRemainingUsd - spendSinceSnapshot));
-    safeCreditsSpendableNowUsd = Math.max(0, round2(estimatedCreditsRemainingUsd - budget.promoCreditsSafetyBufferUsd));
+    const spendSinceSnapshot = Math.max(0, round2(cumulativeSpendUsd - promoBaseline));
+    estimatedCreditsRemainingUsd = Math.max(0, round2(promoRemaining - spendSinceSnapshot));
+    safeCreditsSpendableNowUsd = Math.max(0, round2(estimatedCreditsRemainingUsd - promoBuffer));
     effectiveMonthlyHardStopUsd = round2(
-      Math.min(budget.hardStopUsd, round2(cloud.monthlySpendUsd + safeCreditsSpendableNowUsd)),
+      Math.min(monthlyHardStopUsd, round2(monthlySpendUsd + safeCreditsSpendableNowUsd)),
     );
 
     if (expiresAt) {
@@ -761,19 +800,19 @@ export function evaluateCloudBudgetGuard(
       }
     }
     if (!blockReason && safeCreditsSpendableNowUsd <= 0) {
-      blockReason = `Créditos promocionales en colchón de seguridad: quedan ~USD ${estimatedCreditsRemainingUsd.toFixed(2)} (colchón USD ${budget.promoCreditsSafetyBufferUsd.toFixed(2)}; vencen ${expiresAt ?? 'sin fecha'}).`;
+      blockReason = `Créditos promocionales en colchón de seguridad: quedan ~USD ${estimatedCreditsRemainingUsd.toFixed(2)} (colchón USD ${promoBuffer.toFixed(2)}; vencen ${expiresAt ?? 'sin fecha'}).`;
     }
   }
 
-  if (!blockReason && cloud.monthlySpendUsd >= effectiveMonthlyHardStopUsd) {
-    blockReason = `Tope cloud alcanzado: USD ${cloud.monthlySpendUsd.toFixed(2)} >= hard stop efectivo USD ${effectiveMonthlyHardStopUsd.toFixed(2)} (límite mensual USD ${budget.monthlyCapUsd} solo créditos).`;
+  if (!blockReason && monthlySpendUsd >= effectiveMonthlyHardStopUsd) {
+    blockReason = `Tope cloud alcanzado: USD ${monthlySpendUsd.toFixed(2)} >= hard stop efectivo USD ${effectiveMonthlyHardStopUsd.toFixed(2)} (límite mensual USD ${monthlyCapUsd} solo créditos).`;
   }
 
   return {
-    monthlySpendUsd: cloud.monthlySpendUsd,
-    monthlyCapUsd: budget.monthlyCapUsd,
-    monthlyHardStopUsd: budget.hardStopUsd,
-    cumulativeSpendUsd: cloud.cumulativeSpendUsd,
+    monthlySpendUsd,
+    monthlyCapUsd,
+    monthlyHardStopUsd,
+    cumulativeSpendUsd,
     promoEnabled,
     estimatedCreditsRemainingUsd,
     safeCreditsSpendableNowUsd,
@@ -873,13 +912,107 @@ export function resolveGcpPinGroup(projectId: string, cfg: ComputeConfig): GcpCp
  */
 export function isVpsCompatibleCommand(shellCommand?: string): boolean {
   if (!shellCommand || !shellCommand.trim()) return true;
-  if (/\b(dotnet|godot|probar\.sh|capturar-matriz\.sh|export-(?:linux|windows|macos)\.(?:sh|ps1))\b/i.test(shellCommand)) {
+  if (
+    /\b(dotnet|godot(?:4|-mono|-headless|_headless)?|msbuild|probar\.sh|capturar-matriz\.sh|export-(?:linux|windows|macos)\.(?:sh|ps1))\b/i.test(
+      shellCommand,
+    )
+  ) {
     return false;
   }
-  if (/\.(?:csproj|sln)\b/i.test(shellCommand)) {
+  if (/\.(?:csproj|fsproj|vbproj|sln|godot)\b/i.test(shellCommand)) {
     return false;
   }
   return true;
+}
+
+const VALID_POOL_SET = new Set<string>(ALL_LEASE_POOLS);
+
+function sanitizePid(raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw <= 0) return null;
+  return raw;
+}
+
+function sanitizeLeaseEntry(raw: unknown): GlobalComputeLease | null {
+  if (!isPlainObject(raw)) return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const pool = typeof raw.pool === 'string' ? raw.pool.trim() : '';
+  const project = typeof raw.project === 'string' ? raw.project.trim().toLowerCase() : '';
+  const holder = typeof raw.holder === 'string' ? raw.holder.trim() : '';
+  const expiresAt = typeof raw.expiresAt === 'string' ? raw.expiresAt.trim() : '';
+  if (!id || !VALID_POOL_SET.has(pool) || !project || !holder) return null;
+  const expMs = Date.parse(expiresAt);
+  if (!Number.isFinite(expMs)) return null;
+  const acquiredAt =
+    typeof raw.acquiredAt === 'string' && Number.isFinite(Date.parse(raw.acquiredAt))
+      ? raw.acquiredAt
+      : new Date(expMs).toISOString();
+  const pinGroup: GcpCpuPinGroup | undefined =
+    raw.pinGroup === '0-9' || raw.pinGroup === '10-15' ? raw.pinGroup : undefined;
+  return {
+    id,
+    pool: pool as LeasePoolName,
+    ...(pinGroup ? { pinGroup } : {}),
+    project,
+    holder,
+    tool: typeof raw.tool === 'string' && raw.tool.trim() ? raw.tool.trim() : 'unknown',
+    pid: sanitizePid(raw.pid),
+    ...(typeof raw.command === 'string' && raw.command.trim() ? { command: raw.command.trim().slice(0, 160) } : {}),
+    acquiredAt,
+    expiresAt,
+  };
+}
+
+function sanitizeWaiterEntry(raw: unknown): GlobalComputeWaiter | null {
+  if (!isPlainObject(raw)) return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const pool = typeof raw.pool === 'string' ? raw.pool.trim() : '';
+  const project = typeof raw.project === 'string' ? raw.project.trim().toLowerCase() : '';
+  const holder = typeof raw.holder === 'string' ? raw.holder.trim() : '';
+  const expiresAt = typeof raw.expiresAt === 'string' ? raw.expiresAt.trim() : '';
+  if (!id || !VALID_POOL_SET.has(pool) || !project || !holder) return null;
+  const expMs = Date.parse(expiresAt);
+  if (!Number.isFinite(expMs)) return null;
+  const queuedAt =
+    typeof raw.queuedAt === 'string' && Number.isFinite(Date.parse(raw.queuedAt))
+      ? raw.queuedAt
+      : new Date(expMs).toISOString();
+  const pinGroup: GcpCpuPinGroup | undefined =
+    raw.pinGroup === '0-9' || raw.pinGroup === '10-15' ? raw.pinGroup : undefined;
+  return {
+    id,
+    pool: pool as LeasePoolName,
+    ...(pinGroup ? { pinGroup } : {}),
+    project,
+    holder,
+    tool: typeof raw.tool === 'string' && raw.tool.trim() ? raw.tool.trim() : 'unknown',
+    pid: sanitizePid(raw.pid),
+    ...(typeof raw.command === 'string' && raw.command.trim() ? { command: raw.command.trim().slice(0, 160) } : {}),
+    queuedAt,
+    expiresAt,
+  };
+}
+
+function isActiveRecord(rec: { expiresAt: string; pid: number | null }, nowMs: number): boolean {
+  const exp = Date.parse(rec.expiresAt);
+  if (!Number.isFinite(exp) || exp <= nowMs) return false;
+  if (rec.pid !== null && !isPidAlive(rec.pid)) return false;
+  return true;
+}
+
+function writeAtomicJson(filePath: string, payload: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = atomicTempPath(filePath);
+  try {
+    writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
 }
 
 export class ComputeStore {
@@ -949,21 +1082,11 @@ export class ComputeStore {
   }
 
   listWaiters(nowMs = Date.now()): GlobalComputeWaiter[] {
-    const raw = this.readWaitersRaw();
-    const active = raw.filter((w) => {
-      const exp = Date.parse(w.expiresAt);
-      if (Number.isFinite(exp) && exp <= nowMs) return false;
-      if (w.pid !== null && !isPidAlive(w.pid)) return false;
-      return true;
-    });
-    if (active.length !== raw.length) {
+    const { entries: raw, hadMalformed } = this.readWaitersRawChecked();
+    const active = raw.filter((w) => isActiveRecord(w, nowMs));
+    if (hadMalformed || active.length !== raw.length) {
       this.withLeaseLock(() => {
-        const latest = this.readWaitersRaw().filter((w) => {
-          const exp = Date.parse(w.expiresAt);
-          if (Number.isFinite(exp) && exp <= nowMs) return false;
-          if (w.pid !== null && !isPidAlive(w.pid)) return false;
-          return true;
-        });
+        const latest = this.readWaitersRaw().filter((w) => isActiveRecord(w, nowMs));
         this.writeWaitersRaw(latest);
       });
     }
@@ -980,24 +1103,21 @@ export class ComputeStore {
     waitSeconds?: number;
   }): GlobalComputeWaiter {
     const cfg = this.getConfig();
-    const pinGroup = params.pool === 'gcp-cpu' ? resolveGcpPinGroup(params.project, cfg) : undefined;
-    const ttlSec = Math.max(30, Math.min(24 * 3600, Math.round((params.waitSeconds ?? 600) + 60)));
+    const normalizedProject = params.project.trim().toLowerCase() || 'general';
+    const pinGroup = params.pool === 'gcp-cpu' ? resolveGcpPinGroup(normalizedProject, cfg) : undefined;
+    const waitSec = clampNum(params.waitSeconds, 600, 0, 24 * 3600);
+    const ttlSec = clampNum(waitSec + 60, 660, 30, 24 * 3600);
     return this.withLeaseLock(() => {
       const nowMs = Date.now();
-      const active = this.readWaitersRaw().filter((w) => {
-        const exp = Date.parse(w.expiresAt);
-        if (Number.isFinite(exp) && exp <= nowMs) return false;
-        if (w.pid !== null && !isPidAlive(w.pid)) return false;
-        return true;
-      });
+      const active = this.readWaitersRaw().filter((w) => isActiveRecord(w, nowMs));
       const waiter: GlobalComputeWaiter = {
         id: `wait-${randomUUID().slice(0, 8)}`,
         pool: params.pool,
         ...(pinGroup ? { pinGroup } : {}),
-        project: params.project.trim() || 'general',
+        project: normalizedProject,
         holder: params.holder.trim() || 'agent',
         tool: params.tool?.trim() || 'antigravity',
-        pid: params.pid ?? null,
+        pid: sanitizePid(params.pid),
         ...(params.command?.trim() ? { command: params.command.trim().slice(0, 160) } : {}),
         queuedAt: new Date(nowMs).toISOString(),
         expiresAt: new Date(nowMs + ttlSec * 1000).toISOString(),
@@ -1019,21 +1139,11 @@ export class ComputeStore {
   }
 
   listLeases(nowMs = Date.now()): GlobalComputeLease[] {
-    const raw = this.readLeasesRaw();
-    const active = raw.filter((l) => {
-      const exp = Date.parse(l.expiresAt);
-      if (Number.isFinite(exp) && exp <= nowMs) return false;
-      if (l.pid !== null && !isPidAlive(l.pid)) return false;
-      return true;
-    });
-    if (active.length !== raw.length) {
+    const { entries: raw, hadMalformed } = this.readLeasesRawChecked();
+    const active = raw.filter((l) => isActiveRecord(l, nowMs));
+    if (hadMalformed || active.length !== raw.length) {
       this.withLeaseLock(() => {
-        const latest = this.readLeasesRaw().filter((l) => {
-          const exp = Date.parse(l.expiresAt);
-          if (Number.isFinite(exp) && exp <= nowMs) return false;
-          if (l.pid !== null && !isPidAlive(l.pid)) return false;
-          return true;
-        });
+        const latest = this.readLeasesRaw().filter((l) => isActiveRecord(l, nowMs));
         this.writeLeasesRaw(latest);
       });
     }
@@ -1050,23 +1160,24 @@ export class ComputeStore {
     ttlSeconds?: number;
   }): { acquired: boolean; lease?: GlobalComputeLease; reason?: string; activeHolders: string[] } {
     const cfg = this.getConfig();
+    const normalizedProject = params.project.trim().toLowerCase() || 'general';
     const cap = this.poolCapacity(params.pool, cfg);
-    const ttlSec = Math.max(30, Math.min(24 * 3600, Math.round(params.ttlSeconds ?? 1800)));
+    const ttlSec = clampNum(params.ttlSeconds, 1800, 30, 24 * 3600);
 
     // Guardrail check for cloud pools
     if (params.pool === 'gcp-gpu' || params.pool === 'gcp-cpu') {
-      const proj = cfg.projects.find((p) => p.id === params.project);
+      const proj = cfg.projects.find((p) => p.id === normalizedProject);
       if (proj?.cloudPaused) {
         return {
           acquired: false,
-          reason: `Proyecto "${params.project}" tiene cloud pausado en compute.json.`,
+          reason: `Proyecto "${normalizedProject}" tiene cloud pausado en compute.json.`,
           activeHolders: [],
         };
       }
       if (params.pool === 'gcp-gpu' && proj && !proj.allowGpuL4) {
         return {
           acquired: false,
-          reason: `Proyecto "${params.project}" no tiene habilitado el uso de GPU L4 en compute.json.`,
+          reason: `Proyecto "${normalizedProject}" no tiene habilitado el uso de GPU L4 en compute.json.`,
           activeHolders: [],
         };
       }
@@ -1083,14 +1194,9 @@ export class ComputeStore {
 
     return this.withLeaseLock(() => {
       const nowMs = Date.now();
-      const active = this.readLeasesRaw().filter((l) => {
-        const exp = Date.parse(l.expiresAt);
-        if (Number.isFinite(exp) && exp <= nowMs) return false;
-        if (l.pid !== null && !isPidAlive(l.pid)) return false;
-        return true;
-      });
+      const active = this.readLeasesRaw().filter((l) => isActiveRecord(l, nowMs));
       const inPool = active.filter((l) => l.pool === params.pool);
-      const pinGroup = params.pool === 'gcp-cpu' ? resolveGcpPinGroup(params.project, cfg) : undefined;
+      const pinGroup = params.pool === 'gcp-cpu' ? resolveGcpPinGroup(normalizedProject, cfg) : undefined;
       if (params.pool === 'gcp-cpu' && pinGroup) {
         const pinCap = this.gcpPinCapacity(pinGroup, cfg);
         const inPin = inPool.filter((l) => (l.pinGroup ?? resolveGcpPinGroup(l.project, cfg)) === pinGroup);
@@ -1114,10 +1220,10 @@ export class ComputeStore {
         id: `lease-${randomUUID().slice(0, 8)}`,
         pool: params.pool,
         ...(pinGroup ? { pinGroup } : {}),
-        project: params.project.trim() || 'general',
+        project: normalizedProject,
         holder: params.holder.trim() || 'agent',
         tool: params.tool?.trim() || 'antigravity',
-        pid: params.pid ?? null,
+        pid: sanitizePid(params.pid),
         ...(params.command?.trim() ? { command: params.command.trim().slice(0, 160) } : {}),
         acquiredAt: new Date(nowMs).toISOString(),
         expiresAt: new Date(nowMs + ttlSec * 1000).toISOString(),
@@ -1147,13 +1253,15 @@ export class ComputeStore {
     profile: ComputeProfile = 'auto',
     opts?: { command?: string },
   ): RouteRecommendation {
+    const normalizedProject = projectId.trim().toLowerCase() || 'general';
     const cfg = this.getConfig();
     const localPc = readLiveLocalPcTelemetry(cfg.localPc);
     const cloud = readLiveCloudTelemetry(this.telemetryOpts);
     const leases = this.listLeases();
-    const proj = cfg.projects.find((p) => p.id === projectId);
-    const pinGroup = resolveGcpPinGroup(projectId, cfg);
+    const proj = cfg.projects.find((p) => p.id === normalizedProject);
+    const pinGroup = resolveGcpPinGroup(normalizedProject, cfg);
     const warnings: string[] = [];
+    projectId = normalizedProject;
 
     const poolUsage = (pool: LeasePoolName) => {
       if (pool === 'gcp-cpu') {
@@ -1446,7 +1554,13 @@ export class ComputeStore {
 
   private reloadIfChanged(): void {
     try {
-      if (!existsSync(this.filePath)) return;
+      if (!existsSync(this.filePath)) {
+        if (this.lastMtimeMs !== 0) {
+          this.cached = cloneDefaultConfig();
+          this.lastMtimeMs = 0;
+        }
+        return;
+      }
       const st = statSync(this.filePath);
       if (st.mtimeMs !== this.lastMtimeMs) this.reloadFromDisk();
     } catch {
@@ -1462,7 +1576,16 @@ export class ComputeStore {
         return;
       }
       const st = statSync(this.filePath);
-      const parsed = JSON.parse(readFileSync(this.filePath, 'utf8'));
+      const rawText = readFileSync(this.filePath, 'utf8');
+      if (!rawText.trim()) {
+        this.cached = cloneDefaultConfig();
+        return;
+      }
+      const parsed: unknown = JSON.parse(rawText);
+      if (!isPlainObject(parsed)) {
+        this.cached = cloneDefaultConfig();
+        return;
+      }
       this.cached = normalizeComputeConfig(parsed, DEFAULT_COMPUTE_CONFIG);
       this.lastMtimeMs = st.mtimeMs;
     } catch {
@@ -1471,10 +1594,7 @@ export class ComputeStore {
   }
 
   private saveConfig(cfg: ComputeConfig): void {
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const tmp = atomicTempPath(this.filePath);
-    writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
-    renameSync(tmp, this.filePath);
+    writeAtomicJson(this.filePath, cfg);
     this.cached = cfg;
     try {
       this.lastMtimeMs = statSync(this.filePath).mtimeMs;
@@ -1483,53 +1603,108 @@ export class ComputeStore {
     }
   }
 
-  private readLeasesRaw(): GlobalComputeLease[] {
+  private readLeasesRawChecked(): { entries: GlobalComputeLease[]; hadMalformed: boolean } {
     try {
-      if (!existsSync(this.leasesPath)) return [];
-      const parsed = JSON.parse(readFileSync(this.leasesPath, 'utf8'));
-      return Array.isArray(parsed) ? (parsed as GlobalComputeLease[]) : [];
+      if (!existsSync(this.leasesPath)) return { entries: [], hadMalformed: false };
+      const rawText = readFileSync(this.leasesPath, 'utf8');
+      if (!rawText.trim()) return { entries: [], hadMalformed: true };
+      const parsed: unknown = JSON.parse(rawText);
+      if (!Array.isArray(parsed)) return { entries: [], hadMalformed: true };
+      const entries: GlobalComputeLease[] = [];
+      let hadMalformed = false;
+      for (const item of parsed) {
+        const clean = sanitizeLeaseEntry(item);
+        if (clean) entries.push(clean);
+        else hadMalformed = true;
+      }
+      return { entries, hadMalformed };
     } catch {
-      return [];
+      return { entries: [], hadMalformed: false };
     }
+  }
+
+  private readLeasesRaw(): GlobalComputeLease[] {
+    return this.readLeasesRawChecked().entries;
   }
 
   private writeLeasesRaw(leases: GlobalComputeLease[]): void {
-    mkdirSync(dirname(this.leasesPath), { recursive: true });
-    const tmp = atomicTempPath(this.leasesPath);
-    writeFileSync(tmp, JSON.stringify(leases, null, 2) + '\n', 'utf8');
-    renameSync(tmp, this.leasesPath);
+    writeAtomicJson(this.leasesPath, leases);
   }
 
-  private readWaitersRaw(): GlobalComputeWaiter[] {
+  private readWaitersRawChecked(): { entries: GlobalComputeWaiter[]; hadMalformed: boolean } {
     try {
-      if (!existsSync(this.waitersPath)) return [];
-      const parsed = JSON.parse(readFileSync(this.waitersPath, 'utf8'));
-      return Array.isArray(parsed) ? (parsed as GlobalComputeWaiter[]) : [];
+      if (!existsSync(this.waitersPath)) return { entries: [], hadMalformed: false };
+      const rawText = readFileSync(this.waitersPath, 'utf8');
+      if (!rawText.trim()) return { entries: [], hadMalformed: true };
+      const parsed: unknown = JSON.parse(rawText);
+      if (!Array.isArray(parsed)) return { entries: [], hadMalformed: true };
+      const entries: GlobalComputeWaiter[] = [];
+      let hadMalformed = false;
+      for (const item of parsed) {
+        const clean = sanitizeWaiterEntry(item);
+        if (clean) entries.push(clean);
+        else hadMalformed = true;
+      }
+      return { entries, hadMalformed };
     } catch {
-      return [];
+      return { entries: [], hadMalformed: false };
     }
   }
 
+  private readWaitersRaw(): GlobalComputeWaiter[] {
+    return this.readWaitersRawChecked().entries;
+  }
+
   private writeWaitersRaw(waiters: GlobalComputeWaiter[]): void {
-    mkdirSync(dirname(this.waitersPath), { recursive: true });
-    const tmp = atomicTempPath(this.waitersPath);
-    writeFileSync(tmp, JSON.stringify(waiters, null, 2) + '\n', 'utf8');
-    renameSync(tmp, this.waitersPath);
+    writeAtomicJson(this.waitersPath, waiters);
+  }
+
+  private isLockStaleOrDead(): boolean {
+    try {
+      const st = statSync(this.leaseLockPath);
+      const ageMs = Date.now() - st.mtimeMs;
+      if (ageMs > 10_000) return true;
+      // Avoid racing an active holder between openSync('wx') and writeSync(metadata).
+      if (ageMs < 50) return false;
+      const content = readFileSync(this.leaseLockPath, 'utf8').trim();
+      if (!content) return false;
+      const firstLine = content.split(/\r?\n/)[0]?.trim() ?? '';
+      let ownerPid: number | null = null;
+      if (/^\d+$/.test(firstLine)) {
+        ownerPid = Number(firstLine);
+      } else if (content.startsWith('{')) {
+        const parsed: unknown = JSON.parse(content);
+        if (isPlainObject(parsed) && typeof parsed.pid === 'number') {
+          ownerPid = sanitizePid(parsed.pid);
+        }
+      }
+      if (ownerPid !== null && !isPidAlive(ownerPid)) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
   }
 
   private withLeaseLock<T>(fn: () => T): T {
     mkdirSync(dirname(this.leaseLockPath), { recursive: true });
     const deadline = Date.now() + 3000;
+    const token = randomUUID();
     let fd: number | null = null;
     while (fd === null) {
       try {
         fd = openSync(this.leaseLockPath, 'wx');
+        try {
+          writeSync(fd, JSON.stringify({ pid: process.pid, token, acquiredAt: Date.now() }) + '\n');
+        } catch {
+          // Best-effort metadata write
+        }
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-        // Break stale lock older than 10s
+        // Break stale lock (>10s) or lock held by a dead PID
         try {
-          const st = statSync(this.leaseLockPath);
-          if (Date.now() - st.mtimeMs > 10_000) {
+          if (this.isLockStaleOrDead()) {
             unlinkSync(this.leaseLockPath);
             continue;
           }
@@ -1551,9 +1726,13 @@ export class ComputeStore {
         // ignore
       }
       try {
-        rmSync(this.leaseLockPath, { force: true });
+        // Only remove the lock file if it is still owned by this acquisition token.
+        const current = readFileSync(this.leaseLockPath, 'utf8');
+        if (current.includes(token)) {
+          rmSync(this.leaseLockPath, { force: true });
+        }
       } catch {
-        // ignore
+        // Already removed or replaced
       }
     }
   }
