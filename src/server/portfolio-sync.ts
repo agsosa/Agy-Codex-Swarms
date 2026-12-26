@@ -11,7 +11,7 @@ export interface PortfolioFrontManifest {
   absorption_order: number;
   name: string;
   category: string;
-  status: 'ready_to_absorb' | 'triage_worktrees' | 'coexist_inflight' | 'absorbed';
+  status: 'ready_to_absorb' | 'triage_worktrees' | 'coexist_inflight' | 'coexist_smart' | 'absorbed';
   migration_label: string;
   primary_repo: string;
   owned_scope: string[];
@@ -437,7 +437,10 @@ export async function loadOrSyncPortfolio(opts?: {
       delete front.external_inflight.active_details;
     }
     if (front.id === 'mmorpg-assets-3d') {
-      front.external_inflight.codex_desktop_threads = procScan.codexDesktopCount;
+      front.external_inflight.codex_desktop_threads =
+        front.status === 'coexist_smart'
+          ? Math.max(procScan.codexDesktopCount, front.external_inflight.codex_desktop_threads || 0)
+          : procScan.codexDesktopCount;
     }
 
     const targets = getWorktreeTargetsForFront(front.id);
@@ -478,7 +481,7 @@ export async function loadOrSyncPortfolio(opts?: {
       front.worktree_audit.highlights = highlights;
     }
 
-    if (front.status !== 'absorbed') {
+    if (front.status !== 'absorbed' && front.status !== 'coexist_smart') {
       if (front.external_inflight.t3_claude_sessions > 0) {
         front.status = 'coexist_inflight';
         front.migration_label = `${front.external_inflight.t3_claude_sessions} sesiones T3 activas — esperar cierre de turnos`;

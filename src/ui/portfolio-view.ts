@@ -36,6 +36,7 @@ function statusMeta(status: PortfolioFrontManifest['status']): { cls: string; sh
   if (status === 'ready_to_absorb') return { cls: 'pf-badge-ok', short: 'Listo ya' };
   if (status === 'triage_worktrees') return { cls: 'pf-badge-warn', short: 'Triage' };
   if (status === 'coexist_inflight') return { cls: 'pf-badge-info', short: 'En vuelo T3' };
+  if (status === 'coexist_smart') return { cls: 'pf-badge-surge', short: 'Convivencia Codex' };
   return { cls: 'pf-badge-ok', short: 'Absorbido' };
 }
 
@@ -93,7 +94,12 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
   }
 
   const allFronts = [...manifest.fronts].sort((a, b) => a.absorption_order - b.absorption_order);
-  const filtered = s.filter === 'all' ? allFronts : allFronts.filter((f) => f.status === s.filter);
+  const filtered =
+    s.filter === 'all'
+      ? allFronts
+      : s.filter === 'coexist_inflight'
+        ? allFronts.filter((f) => f.status === 'coexist_inflight' || f.status === 'coexist_smart')
+        : allFronts.filter((f) => f.status === s.filter);
   const selected =
     filtered.find((f) => f.id === s.selectedId) ??
     allFronts.find((f) => f.id === s.selectedId) ??
@@ -103,7 +109,7 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
 
   const readyCount = allFronts.filter((f) => f.status === 'ready_to_absorb').length;
   const triageCount = allFronts.filter((f) => f.status === 'triage_worktrees').length;
-  const inflightFrontCount = allFronts.filter((f) => f.status === 'coexist_inflight').length;
+  const inflightFrontCount = allFronts.filter((f) => f.status === 'coexist_inflight' || f.status === 'coexist_smart').length;
   const totalT3 = allFronts.reduce((acc, f) => acc + (f.external_inflight?.t3_claude_sessions ?? 0), 0);
   const totalCodexExt = allFronts.reduce((acc, f) => acc + (f.external_inflight?.codex_desktop_threads ?? 0), 0);
   const totalWt = allFronts.reduce((acc, f) => acc + (f.worktree_audit?.total ?? 0), 0);
