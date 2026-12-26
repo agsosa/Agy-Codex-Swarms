@@ -2,7 +2,32 @@ import { execFile } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { evaluateQuotaPosture, type QuotaPolicyConfig } from './quota-policy.js';
+import {
+  buildComputeDoctorReport,
+  computeBurnAnalytics,
+} from './compute-analytics.js';
+import {
+  ALL_LEASE_POOLS,
+  DEFAULT_COMPUTE_CONFIG,
+  evaluateCloudBudgetGuard,
+  normalizeComputeConfig,
+  readLiveCloudTelemetry,
+  readLiveLocalPcTelemetry,
+  resolveGcpPinGroup,
+  type ComputeConfig,
+  type ComputeSnapshot,
+  type GcpCpuPinGroup,
+  type GlobalComputeLease,
+  type GlobalComputeWaiter,
+  type LeasePoolName,
+} from './compute-store.js';
+import { configuredDataDir, defaultDataDir } from './data-paths.js';
+import {
+  evaluateQuotaPosture,
+  forecastFleetHeadroom,
+  type FleetHeadroomForecast,
+  type QuotaPolicyConfig,
+} from './quota-policy.js';
 import type { QuotaSnapshot } from './types.js';
 
 export interface PortfolioFrontManifest {
@@ -69,6 +94,16 @@ export interface PortfolioManifest {
   fronts: PortfolioFrontManifest[];
 }
 
+export interface PortfolioComputeHealth {
+  health: 'healthy' | 'degraded' | 'critical';
+  activeHourlyBurnUsd: number;
+  monthlySpendUsd: number;
+  estimatedCreditsRemainingUsd: number | null;
+  activeLeases: number;
+  activeWaiters: number;
+  topFinding?: string;
+}
+
 export interface PortfolioSyncResult {
   available: boolean;
   hqDir: string;
@@ -76,7 +111,162 @@ export interface PortfolioSyncResult {
   scannedAt: string;
   refreshed: boolean;
   manifest: PortfolioManifest | null;
+  computeHealth?: PortfolioComputeHealth;
+  headroomForecast?: FleetHeadroomForecast;
   error?: string;
+}
+
+function isPidAliveReadOnly(pid: number | null | undefined): boolean {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function poolCapacityFor(pool: LeasePoolName, cfg: ComputeConfig): number {
+  switch (pool) {
+    case 'local-build':
+      return cfg.localPc.maxLocalBuilds;
+    case 'local-browser':
+      return cfg.localPc.maxLocalBrowsers;
+    case 'local-gpu':
+      return cfg.localPc.maxLocalGpuJobs;
+    case 'gcp-cpu':
+      return cfg.cloudBudget.gcpBrieluLanes + cfg.cloudBudget.gcpSharedLanes;
+    case 'gcp-gpu':
+      return 1;
+    case 'vps':
+      return 1;
+  }
+}
+
+function readJsonArrayReadOnly<T>(filePath: string): T[] {
+  try {
+    if (!existsSync(filePath)) return [];
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Strictly read-only compute health summary for Portfolio HQ.
+ * Never writes `compute.json`, `leases.json`, `waiters.json`, or lock files,
+ * and never throws on missing/unreadable directories.
+ */
+function readComputeHealthReadOnly(opts?: {
+  dataDir?: string;
+  telemetryOpts?: {
+    gcpDir?: string;
+    remoteRunCacheDir?: string;
+    brieluCacheDir?: string;
+    a3dQueueDir?: string;
+  };
+  nowMs?: number;
+}): PortfolioComputeHealth | undefined {
+  try {
+    const nowMs = opts?.nowMs ?? Date.now();
+    const dataDir = opts?.dataDir ?? configuredDataDir() ?? defaultDataDir();
+    const filePath = join(dataDir, 'compute.json');
+    const leasesPath = join(dataDir, 'leases.json');
+    const waitersPath = join(dataDir, 'waiters.json');
+
+    let config: ComputeConfig = JSON.parse(JSON.stringify(DEFAULT_COMPUTE_CONFIG)) as ComputeConfig;
+    try {
+      if (existsSync(filePath)) {
+        config = normalizeComputeConfig(JSON.parse(readFileSync(filePath, 'utf8')), DEFAULT_COMPUTE_CONFIG);
+      }
+    } catch {
+      // Keep default config on parse error
+    }
+
+    const leases = readJsonArrayReadOnly<GlobalComputeLease>(leasesPath).filter((l) => {
+      const exp = Date.parse(l.expiresAt);
+      if (Number.isFinite(exp) && exp <= nowMs) return false;
+      if (l.pid !== null && !isPidAliveReadOnly(l.pid)) return false;
+      return true;
+    });
+    const waiters = readJsonArrayReadOnly<GlobalComputeWaiter>(waitersPath).filter((w) => {
+      const exp = Date.parse(w.expiresAt);
+      if (Number.isFinite(exp) && exp <= nowMs) return false;
+      if (w.pid !== null && !isPidAliveReadOnly(w.pid)) return false;
+      return true;
+    });
+
+    const localPc = readLiveLocalPcTelemetry(config.localPc);
+    const cloud = readLiveCloudTelemetry({ ...opts?.telemetryOpts, nowMs });
+    const budgetGuard = evaluateCloudBudgetGuard(cloud, config.cloudBudget, nowMs);
+    const gcpDir = opts?.telemetryOpts?.gcpDir ?? join(homedir(), '.cache', 'kernel-plan', 'gcp');
+    const analytics = computeBurnAnalytics({
+      gcpDir,
+      cloud,
+      budgetGuard,
+      budgetPolicy: config.cloudBudget,
+      nowMs,
+    });
+
+    const poolStatus = {} as ComputeSnapshot['poolStatus'];
+    for (const pool of ALL_LEASE_POOLS) {
+      const active = leases.filter((l) => l.pool === pool);
+      const queued = waiters.filter((w) => w.pool === pool).length;
+      poolStatus[pool] = {
+        used: active.length,
+        capacity: poolCapacityFor(pool, config),
+        queued,
+        holders: active.map((l) => `${l.project}/${l.holder} (${l.tool})`),
+      };
+    }
+
+    const gcpCpuPins = {} as ComputeSnapshot['gcpCpuPins'];
+    for (const pin of ['0-9', '10-15'] as GcpCpuPinGroup[]) {
+      const activePin = leases.filter(
+        (l) => l.pool === 'gcp-cpu' && (l.pinGroup ?? resolveGcpPinGroup(l.project, config)) === pin,
+      );
+      const queuedPin = waiters.filter(
+        (w) => w.pool === 'gcp-cpu' && (w.pinGroup ?? resolveGcpPinGroup(w.project, config)) === pin,
+      ).length;
+      gcpCpuPins[pin] = {
+        used: activePin.length,
+        capacity: pin === '0-9' ? config.cloudBudget.gcpBrieluLanes : config.cloudBudget.gcpSharedLanes,
+        queued: queuedPin,
+        holders: activePin.map((l) => `${l.project}/${l.holder} (${l.tool})`),
+      };
+    }
+
+    const snapshot: ComputeSnapshot = {
+      config,
+      defaults: JSON.parse(JSON.stringify(DEFAULT_COMPUTE_CONFIG)) as ComputeConfig,
+      filePath,
+      leasesPath,
+      capturedAt: new Date(nowMs).toISOString(),
+      localPc,
+      cloud,
+      budgetGuard,
+      analytics,
+      leases,
+      waiters,
+      poolStatus,
+      gcpCpuPins,
+    };
+
+    const report = buildComputeDoctorReport(snapshot, { nowMs });
+    const top = report.findings[0];
+    return {
+      health: report.health,
+      activeHourlyBurnUsd: report.burn.activeHourlyBurnUsd,
+      monthlySpendUsd: cloud.monthlySpendUsd,
+      estimatedCreditsRemainingUsd: budgetGuard.estimatedCreditsRemainingUsd,
+      activeLeases: leases.length,
+      activeWaiters: waiters.length,
+      ...(top ? { topFinding: `[${top.severity.toUpperCase()}] ${top.code} — ${top.title}` } : {}),
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 function execFileText(cmd: string, args: string[], cwd?: string, timeoutMs = 2500): Promise<string | null> {
@@ -355,6 +545,13 @@ export async function loadOrSyncPortfolio(opts?: {
   hqDir?: string;
   quota?: QuotaSnapshot | null;
   policy?: QuotaPolicyConfig;
+  computeDataDir?: string;
+  computeTelemetryOpts?: {
+    gcpDir?: string;
+    remoteRunCacheDir?: string;
+    brieluCacheDir?: string;
+    a3dQueueDir?: string;
+  };
 }): Promise<PortfolioSyncResult> {
   const hqDir = resolvePortfolioHqDir(opts?.hqDir);
   const manifestPath = join(hqDir, 'PORTFOLIO_MANIFEST.json');
@@ -413,6 +610,12 @@ export async function loadOrSyncPortfolio(opts?: {
     target.live_quota_snapshot = next;
   };
 
+  const computeHealth = readComputeHealthReadOnly({
+    dataDir: opts?.computeDataDir,
+    telemetryOpts: opts?.computeTelemetryOpts,
+  });
+  const headroomForecast = opts?.quota ? forecastFleetHeadroom(opts.quota, opts.policy) : undefined;
+
   if (!opts?.refresh) {
     applyLiveQuota(manifest);
     return {
@@ -422,6 +625,8 @@ export async function loadOrSyncPortfolio(opts?: {
       scannedAt: manifest.updated_at || nowIso,
       refreshed: false,
       manifest,
+      ...(computeHealth ? { computeHealth } : {}),
+      ...(headroomForecast ? { headroomForecast } : {}),
     };
   }
 
@@ -516,6 +721,8 @@ export async function loadOrSyncPortfolio(opts?: {
       scannedAt: nowIso,
       refreshed: true,
       manifest,
+      ...(computeHealth ? { computeHealth } : {}),
+      ...(headroomForecast ? { headroomForecast } : {}),
       error: `Scanned live state, but failed to persist files: ${(err as Error).message}`,
     };
   }
@@ -527,5 +734,7 @@ export async function loadOrSyncPortfolio(opts?: {
     scannedAt: nowIso,
     refreshed: true,
     manifest,
+    ...(computeHealth ? { computeHealth } : {}),
+    ...(headroomForecast ? { headroomForecast } : {}),
   };
 }

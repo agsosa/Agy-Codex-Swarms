@@ -19,10 +19,19 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { configuredDataDir, defaultDataDir } from './data-paths.js';
 import {
+  buildComputeDoctorReport,
+  formatBurnSummaryLine,
+  type ComputeBurnAnalytics,
+  type ComputeDoctorFinding,
+  type ComputeDoctorReport,
+} from './compute-analytics.js';
+import {
   ComputeStore,
   isVpsCompatibleCommand,
+  type CloudBudgetGuardStatus,
   type ComputeConfig,
   type ComputeProfile,
+  type ComputeSnapshot,
   type ComputeTarget,
   type LeasePoolName,
   type RouteRecommendation,
@@ -65,6 +74,167 @@ export interface CcRunExecutionPlan {
   } | null;
   warnings: string[];
   reason: string;
+}
+
+export interface CcRunDryRunJsonPayload extends CcRunExecutionPlan {
+  budgetGuard: CloudBudgetGuardStatus;
+  analytics: ComputeBurnAnalytics;
+  doctor: {
+    health: ComputeDoctorReport['health'];
+    findings: ComputeDoctorFinding[];
+  };
+}
+
+const PREFLIGHT_CLOUD_DOCTOR_CODES = new Set([
+  'IDLE_GPU_VM_BURNING',
+  'BUDGET_HARD_STOP_HIT',
+  'PROMO_RUNWAY_RISK',
+]);
+
+export function buildDryRunJsonPayload(
+  plan: CcRunExecutionPlan,
+  snapshot: ComputeSnapshot,
+  report: ComputeDoctorReport = buildComputeDoctorReport(snapshot),
+): CcRunDryRunJsonPayload {
+  return {
+    ...plan,
+    budgetGuard: snapshot.budgetGuard,
+    analytics: snapshot.analytics,
+    doctor: {
+      health: report.health,
+      findings: report.findings
+        .filter((f) => f.severity === 'critical' || f.severity === 'warn')
+        .slice(0, 5),
+    },
+  };
+}
+
+export function selectPreflightDoctorWarnings(report: ComputeDoctorReport): string[] {
+  const relevant = report.findings.filter(
+    (f) =>
+      (f.severity === 'critical' || f.severity === 'warn') &&
+      PREFLIGHT_CLOUD_DOCTOR_CODES.has(f.code),
+  );
+  if (relevant.length === 0) return [];
+  const summary = relevant
+    .map((f) => `[${f.severity.toUpperCase()}] ${f.code}: ${f.detail}`)
+    .join(' | ');
+  return [`cc-run doctor (${report.health.toUpperCase()}): ${summary}`];
+}
+
+export function signalExitCode(sig: NodeJS.Signals): number {
+  if (sig === 'SIGINT') return 130;
+  if (sig === 'SIGTERM') return 143;
+  return 128;
+}
+
+export interface SignalTarget {
+  on(event: 'SIGINT' | 'SIGTERM' | 'exit', listener: (...args: unknown[]) => void): unknown;
+  once(event: 'SIGINT' | 'SIGTERM' | 'exit', listener: (...args: unknown[]) => void): unknown;
+  off(event: 'SIGINT' | 'SIGTERM' | 'exit', listener: (...args: unknown[]) => void): unknown;
+}
+
+export interface SignalCleanupGuard {
+  setWaiterId(id: string | null): void;
+  setLeaseId(id: string | null): void;
+  onSignal(cb: ((sig: NodeJS.Signals) => void) | null): void;
+  getSignal(): NodeJS.Signals | null;
+  cleanupWaiter(): boolean;
+  cleanupLease(): boolean;
+  cleanupResources(): { waiterRemoved: boolean; leaseReleased: boolean };
+  dispose(cleanup?: boolean): void;
+}
+
+export function createSignalCleanupGuard(
+  store: Pick<ComputeStore, 'unregisterWaiter' | 'releaseLease'>,
+  target: SignalTarget = process as unknown as SignalTarget,
+): SignalCleanupGuard {
+  let waiterId: string | null = null;
+  let leaseId: string | null = null;
+  let signalCb: ((sig: NodeJS.Signals) => void) | null = null;
+  let receivedSignal: NodeJS.Signals | null = null;
+  let disposed = false;
+
+  const cleanupWaiter = (): boolean => {
+    if (!waiterId) return false;
+    const id = waiterId;
+    waiterId = null;
+    try {
+      return store.unregisterWaiter(id).removed;
+    } catch {
+      return false;
+    }
+  };
+
+  const cleanupLease = (): boolean => {
+    if (!leaseId) return false;
+    const id = leaseId;
+    leaseId = null;
+    try {
+      return store.releaseLease(id).released;
+    } catch {
+      return false;
+    }
+  };
+
+  const cleanupResources = () => ({
+    waiterRemoved: cleanupWaiter(),
+    leaseReleased: cleanupLease(),
+  });
+
+  const handleSignal = (sig: NodeJS.Signals) => {
+    const firstSignal = receivedSignal === null;
+    receivedSignal = sig;
+    cleanupWaiter();
+    if (signalCb) {
+      try {
+        signalCb(sig);
+      } catch {
+        // ignore callback errors during teardown
+      }
+      if (!firstSignal) {
+        cleanupLease();
+      }
+    } else {
+      cleanupLease();
+    }
+  };
+
+  const onSigInt = () => handleSignal('SIGINT');
+  const onSigTerm = () => handleSignal('SIGTERM');
+  const onExit = () => {
+    cleanupResources();
+  };
+
+  target.on('SIGINT', onSigInt);
+  target.on('SIGTERM', onSigTerm);
+  target.once('exit', onExit);
+
+  return {
+    setWaiterId(id) {
+      waiterId = id;
+    },
+    setLeaseId(id) {
+      leaseId = id;
+    },
+    onSignal(cb) {
+      signalCb = cb;
+    },
+    getSignal() {
+      return receivedSignal;
+    },
+    cleanupWaiter,
+    cleanupLease,
+    cleanupResources,
+    dispose(cleanup = true) {
+      if (disposed) return;
+      disposed = true;
+      target.off('SIGINT', onSigInt);
+      target.off('SIGTERM', onSigTerm);
+      target.off('exit', onExit);
+      if (cleanup) cleanupResources();
+    },
+  };
 }
 
 function shellQuote(arg: string): string {
@@ -320,7 +490,8 @@ export function parseCcRunArgs(argv: string[], defaultCwd = process.cwd()): CcRu
     } else if (a === '--ttl') {
       ttlSeconds = Number(head[++i]) || 3600;
     } else if (a === '--wait') {
-      waitSeconds = Number(head[++i]) || 600;
+      const parsedWait = Number(head[++i]);
+      if (Number.isFinite(parsedWait) && parsedWait >= 0) waitSeconds = parsedWait;
     } else if (a === '--dry-run') {
       dryRun = true;
     } else if (a === '--json') {
@@ -372,7 +543,7 @@ export function parseCcRunArgs(argv: string[], defaultCwd = process.cwd()): CcRu
   };
 }
 
-async function acquireWithWait(
+export async function acquireWithWait(
   store: ComputeStore,
   opts: {
     pool: LeasePoolName;
@@ -384,35 +555,74 @@ async function acquireWithWait(
     ttlSeconds: number;
     waitSeconds: number;
     spilloverPool?: LeasePoolName;
+    guard?: SignalCleanupGuard;
+    pollIntervalMs?: number;
   },
 ) {
   const deadline = Date.now() + Math.max(0, opts.waitSeconds) * 1000;
+  const pollMs = Math.max(10, opts.pollIntervalMs ?? 1500);
+  const ownedGuard = opts.guard ? null : createSignalCleanupGuard(store);
+  const guard = opts.guard ?? ownedGuard!;
   let notified = false;
-  let waiterId: string | null = null;
-  const clearWaiter = () => {
-    if (waiterId) {
-      try {
-        store.unregisterWaiter(waiterId);
-      } catch {
-        // ignore
-      }
-      waiterId = null;
-    }
-  };
-  process.once('exit', clearWaiter);
+
   try {
     while (true) {
+      const sigBefore = guard.getSignal();
+      if (sigBefore) {
+        return {
+          acquired: false,
+          reason: `Interrumpido por ${sigBefore}`,
+          activeHolders: [] as string[],
+          spilledToPool: undefined as LeasePoolName | undefined,
+          abortedBySignal: sigBefore,
+        };
+      }
+
       const res = store.acquireLease(opts);
-      if (res.acquired && res.lease) return { ...res, spilledToPool: undefined as LeasePoolName | undefined };
+      if (res.acquired && res.lease) {
+        const sigRace = guard.getSignal();
+        if (sigRace) {
+          try {
+            store.releaseLease(res.lease.id);
+          } catch {
+            // ignore
+          }
+          return {
+            acquired: false,
+            reason: `Interrumpido por ${sigRace}`,
+            activeHolders: [] as string[],
+            spilledToPool: undefined as LeasePoolName | undefined,
+            abortedBySignal: sigRace,
+          };
+        }
+        return { ...res, spilledToPool: undefined as LeasePoolName | undefined, abortedBySignal: undefined as NodeJS.Signals | undefined };
+      }
+
       if (opts.spilloverPool && opts.spilloverPool !== opts.pool) {
         const spill = store.acquireLease({ ...opts, pool: opts.spilloverPool });
         if (spill.acquired && spill.lease) {
+          const sigRace = guard.getSignal();
+          if (sigRace) {
+            try {
+              store.releaseLease(spill.lease.id);
+            } catch {
+              // ignore
+            }
+            return {
+              acquired: false,
+              reason: `Interrumpido por ${sigRace}`,
+              activeHolders: [] as string[],
+              spilledToPool: undefined as LeasePoolName | undefined,
+              abortedBySignal: sigRace,
+            };
+          }
           console.error(
             `cc-run: ${opts.pool} ocupado (${res.reason ?? 'lleno'}) — desbordando automático a ${opts.spilloverPool}...`,
           );
-          return { ...spill, spilledToPool: opts.spilloverPool };
+          return { ...spill, spilledToPool: opts.spilloverPool, abortedBySignal: undefined as NodeJS.Signals | undefined };
         }
       }
+
       if (
         Date.now() >= deadline ||
         res.reason?.includes('Tope cloud') ||
@@ -420,11 +630,12 @@ async function acquireWithWait(
         res.reason?.includes('pausado') ||
         res.reason?.includes('no tiene habilitado')
       ) {
-        return { ...res, spilledToPool: undefined as LeasePoolName | undefined };
+        return { ...res, spilledToPool: undefined as LeasePoolName | undefined, abortedBySignal: undefined as NodeJS.Signals | undefined };
       }
-      if (!waiterId) {
+
+      if (!notified) {
         try {
-          waiterId = store.registerWaiter({
+          const waiter = store.registerWaiter({
             pool: opts.pool,
             project: opts.project,
             holder: opts.holder,
@@ -432,51 +643,89 @@ async function acquireWithWait(
             pid: opts.pid,
             command: opts.command,
             waitSeconds: opts.waitSeconds,
-          }).id;
+          });
+          guard.setWaiterId(waiter.id);
+          if (guard.getSignal()) {
+            guard.cleanupWaiter();
+            continue;
+          }
         } catch {
           // ignore
         }
-      }
-      if (!notified) {
         console.error(`cc-run: esperando slot en ${opts.pool} (${res.reason ?? 'ocupado'})...`);
         notified = true;
       }
-      await new Promise((r) => setTimeout(r, 1500));
+
+      await new Promise<void>((resolveSleep) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          guard.onSignal(null);
+          resolveSleep();
+        };
+        const timer = setTimeout(finish, pollMs);
+        guard.onSignal(() => {
+          finish();
+        });
+        if (guard.getSignal()) finish();
+      });
     }
   } finally {
-    process.off('exit', clearWaiter);
-    clearWaiter();
+    guard.onSignal(null);
+    guard.cleanupWaiter();
+    if (ownedGuard) {
+      ownedGuard.dispose(false);
+    }
   }
 }
 
-function runSpawned(bin: string, args: string[], cwd: string, envOverlay?: Record<string, string>): Promise<number> {
+function runSpawned(
+  bin: string,
+  args: string[],
+  cwd: string,
+  envOverlay: Record<string, string> | undefined,
+  guard: SignalCleanupGuard,
+): Promise<number> {
   return new Promise((done) => {
     const child = spawn(bin, args, {
       cwd,
       stdio: 'inherit',
       env: envOverlay ? { ...process.env, ...envOverlay } : process.env,
     });
-    const onSig = (sig: NodeJS.Signals) => {
+    let signalCount = 0;
+    guard.onSignal((sig) => {
+      signalCount += 1;
       try {
-        child.kill(sig);
+        child.kill(signalCount > 1 ? 'SIGKILL' : sig);
       } catch {
         // ignore
       }
-    };
-    process.on('SIGINT', onSig);
-    process.on('SIGTERM', onSig);
-    const cleanup = () => {
-      process.off('SIGINT', onSig);
-      process.off('SIGTERM', onSig);
+      if (signalCount > 1) {
+        guard.cleanupLease();
+      }
+    });
+    const pendingSig = guard.getSignal();
+    if (pendingSig) {
+      signalCount = 1;
+      try {
+        child.kill(pendingSig);
+      } catch {
+        // ignore
+      }
+    }
+    const finish = (code: number) => {
+      guard.onSignal(null);
+      done(code);
     };
     child.on('exit', (code, signal) => {
-      cleanup();
-      done(signal ? 128 : (code ?? 1));
+      const sig = guard.getSignal() ?? signal;
+      finish(sig ? signalExitCode(sig) : (code ?? 1));
     });
     child.on('error', (err) => {
-      cleanup();
       console.error(`cc-run: failed to spawn ${bin}: ${err.message}`);
-      done(127);
+      finish(127);
     });
   });
 }
@@ -484,20 +733,22 @@ function runSpawned(bin: string, args: string[], cwd: string, envOverlay?: Recor
 async function main() {
   const parsed = parseCcRunArgs(process.argv.slice(2));
   const store = new ComputeStore(configuredDataDir() ?? defaultDataDir());
-  const config = store.getConfig();
+  const snapshot = store.getSnapshot();
+  const config = snapshot.config;
   const recommendation = store.recommendRoute(parsed.project, parsed.profile, { command: parsed.shellCommand });
   const plan = buildExecutionPlan({ parsed, recommendation, config });
+  const doctorReport = buildComputeDoctorReport(snapshot);
   const proj = config.projects.find((p) => p.id === parsed.project);
   const canSpillGcpToVps =
     !parsed.forceTarget &&
     plan.target === 'gcp-cpu' &&
     (!proj || proj.allowVps) &&
     isVpsCompatibleCommand(parsed.shellCommand) &&
-    !store.getSnapshot().cloud.vps.paused;
+    !snapshot.cloud.vps.paused;
 
   if (parsed.dryRun) {
     if (parsed.asJson) {
-      console.log(JSON.stringify(plan, null, 2));
+      console.log(JSON.stringify(buildDryRunJsonPayload(plan, snapshot, doctorReport), null, 2));
     } else {
       console.log(`cc-run [dry-run] project=${plan.project} profile=${plan.profile} → target=${plan.target} (pool=${plan.pool})`);
       console.log(`Reason: ${plan.reason}`);
@@ -506,13 +757,20 @@ async function main() {
           `Local cgroup: enabled=${plan.cgroup.enabled} CPUQuota=${plan.cgroup.cpuQuotaPct}% MemoryMax=${plan.cgroup.memoryMaxGb}G MemorySwapMax=0`,
         );
       }
+      if (snapshot.analytics.activeHourlyBurnUsd > 0 || snapshot.budgetGuard.promoEnabled) {
+        console.log(`Burn/Runway: ${formatBurnSummaryLine(snapshot.analytics)}`);
+      }
       for (const w of plan.warnings) console.log(`Warning: ${w}`);
+      for (const w of selectPreflightDoctorWarnings(doctorReport)) console.log(w);
       console.log(`Exec: ${plan.bin} ${plan.args.map(shellQuote).join(' ')}`);
     }
     return;
   }
 
   for (const w of plan.warnings) console.error(`cc-run warning: ${w}`);
+  for (const w of selectPreflightDoctorWarnings(doctorReport)) console.error(w);
+
+  const guard = createSignalCleanupGuard(store);
 
   const executePlan = async (execPlan: CcRunExecutionPlan, spilloverPool?: LeasePoolName): Promise<number> => {
     const leaseRes = await acquireWithWait(store, {
@@ -525,7 +783,11 @@ async function main() {
       ttlSeconds: parsed.ttlSeconds,
       waitSeconds: parsed.waitSeconds,
       spilloverPool,
+      guard,
     });
+    if (leaseRes.abortedBySignal) {
+      return signalExitCode(leaseRes.abortedBySignal);
+    }
     if (!leaseRes.acquired || !leaseRes.lease) {
       console.error(`cc-run: no se pudo adquirir lease en ${execPlan.pool}: ${leaseRes.reason}`);
       return 75;
@@ -540,40 +802,43 @@ async function main() {
             poolOverride: 'vps',
           })
         : execPlan;
-    const leaseId = leaseRes.lease.id;
-    const release = () => {
-      try {
-        store.releaseLease(leaseId);
-      } catch {
-        // ignore
-      }
-    };
-    process.once('exit', release);
+    guard.setLeaseId(leaseRes.lease.id);
+    const sigNow = guard.getSignal();
+    if (sigNow) {
+      guard.cleanupResources();
+      return signalExitCode(sigNow);
+    }
     try {
-      return await runSpawned(activePlan.bin, activePlan.args, activePlan.cwd, activePlan.env);
+      return await runSpawned(activePlan.bin, activePlan.args, activePlan.cwd, activePlan.env, guard);
     } finally {
-      process.off('exit', release);
-      release();
+      guard.onSignal(null);
+      guard.cleanupResources();
     }
   };
 
-  let code = await executePlan(plan, canSpillGcpToVps ? 'vps' : undefined);
+  let code = 1;
+  try {
+    code = await executePlan(plan, canSpillGcpToVps ? 'vps' : undefined);
 
-  // Safe local fallback if cloud returned exit 75 (unavailable/busy) and workload is non-GPU (or explicit fallback requested)
-  if (
-    code === 75 &&
-    plan.target !== 'local' &&
-    (parsed.allowLocalFallback || (parsed.profile !== 'heavy-gpu' && !parsed.forceTarget))
-  ) {
-    console.error(`cc-run: destino ${plan.target} no disponible (exit 75) — pasando a PC local con techo cgroup...`);
-    const localPlan = buildExecutionPlan({
-      parsed,
-      recommendation,
-      config,
-      targetOverride: 'local',
-      poolOverride: parsed.profile === 'heavy-gpu' ? 'local-gpu' : 'local-build',
-    });
-    code = await executePlan(localPlan);
+    // Safe local fallback if cloud returned exit 75 (unavailable/busy) and workload is non-GPU (or explicit fallback requested)
+    if (
+      code === 75 &&
+      !guard.getSignal() &&
+      plan.target !== 'local' &&
+      (parsed.allowLocalFallback || (parsed.profile !== 'heavy-gpu' && !parsed.forceTarget))
+    ) {
+      console.error(`cc-run: destino ${plan.target} no disponible (exit 75) — pasando a PC local con techo cgroup...`);
+      const localPlan = buildExecutionPlan({
+        parsed,
+        recommendation,
+        config,
+        targetOverride: 'local',
+        poolOverride: parsed.profile === 'heavy-gpu' ? 'local-gpu' : 'local-build',
+      });
+      code = await executePlan(localPlan);
+    }
+  } finally {
+    guard.dispose(true);
   }
 
   process.exit(code);
