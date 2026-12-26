@@ -3,7 +3,8 @@ function esc(str: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 interface Recipe {
@@ -47,6 +48,22 @@ const RECIPES: Recipe[] = [
     prompt:
       'Usá un worker read-only en claude-haiku-5-5 (model_tier="cheap") para listar los worktrees con commits ahead o cambios sin commitear y proponer un plan de merge limpio, sin borrar ni modificar ninguna rama.',
   },
+  {
+    num: '05',
+    title: 'Ola PRE_RESET_SURGE en gemini-4-neon (xhigh) antes del reset',
+    tag: 'PRE_RESET_SURGE',
+    desc: 'Aprovecha la cuota remanente antes de que venza el ciclo lanzando una ola en paralelo con worktrees disjuntos y verify_command.',
+    prompt:
+      'Corré codex_swarm_status para confirmar que Gemini está en PRE_RESET_SURGE (<= 45 min del reset y >= 12% libre). Lanzá un batch paralelo con gemini-4-neon (effort="xhigh", workspace="worktree", owned_files disjuntos) sobre los cuellos de botella de mayor ROI con completion_gate.verify_command y matá workers [done] apenas se integren.',
+  },
+  {
+    num: '06',
+    title: 'Despacho seguro cross-tool con cc-run + --traer + cc-lease status',
+    tag: 'cc-run · cc-lease',
+    desc: 'Serializa builds/tests y turnos de GPU L4 entre Antigravity, T3 Code y Codex Desktop respetando cgroups locales y tope de créditos.',
+    prompt:
+      'Consultá primero ~/.local/bin/cc-lease status para ver pools, pines 0-9/10-15 y saldo de créditos. Despachá cargas pesadas con ~/.local/bin/cc-run <proyecto> heavy-cpu --repo <dir> -- <cmd>, pruebas locales acotadas con ~/.local/bin/cc-run <proyecto> light -- <cmd>, y corridas L4 exclusivas con ~/.local/bin/cc-run mmorpg-assets-3d heavy-gpu --traer <relpath> --repo <dir> -- <cmd>.',
+  },
 ];
 
 export function renderManualTabHtml(): string {
@@ -85,6 +102,7 @@ export function renderManualTabHtml(): string {
           <nav class="man-toc" aria-label="Secciones del manual">
             <button type="button" class="man-toc-btn" data-man-jump="man-tiers">Modelos &amp; Tiers</button>
             <button type="button" class="man-toc-btn" data-man-jump="man-quotas">Bandas &amp; Guard</button>
+            <button type="button" class="man-toc-btn" data-man-jump="man-compute">Compute Broker</button>
             <button type="button" class="man-toc-btn" data-man-jump="man-tabs">Pestañas &amp; Claude</button>
             <button type="button" class="man-toc-btn" data-man-jump="man-recipes">Recetas</button>
             <button type="button" class="man-toc-btn" data-man-jump="man-rules">Convivencia</button>
@@ -218,10 +236,58 @@ export function renderManualTabHtml(): string {
         </div>
       </section>
 
-      <!-- 3. Two balanced wider cards: Command Center Tabs + Claude & Anti-Goodhart -->
+      <!-- 3. Compute Broker (cc-run + cc-lease) Node Topology -->
+      <section id="man-compute" class="man-card">
+        <div class="man-card-head">
+          <div>
+            <div class="pf-box-label" style="margin-bottom:2px;">3. Compute Broker (<code>cc-run</code> + <code>cc-lease</code>)</div>
+            <div class="text-xs muted">
+              Despacho unificado de builds, tests y renders entre Antigravity, T3 Code y Codex Desktop usando <code>compute.json</code> + <code>leases.json</code> compartidos.
+            </div>
+          </div>
+          <button type="button" class="btn btn-sm" data-center-view="resources">Abrir Resources →</button>
+        </div>
+
+        <div class="man-compute-grid">
+          <div class="man-band is-info">
+            <div class="man-band-head">
+              <span class="pf-badge pf-badge-info">GCP CPU 16 vCPU</span>
+              <span class="mono text-xs muted">0-9 · 10-15</span>
+            </div>
+            <p class="text-xs"><strong>GCP CPU 16 vCPU:</strong> <code>0-9</code> Brielu (10 vCPU) · <code>10-15</code> Aethelion / bay9 / Kernel (6 vCPU). Leases separados por pin bajo tope USD 200/mes solo créditos.</p>
+          </div>
+          <div class="man-band is-surge">
+            <div class="man-band-head">
+              <span class="pf-badge pf-badge-surge">GPU L4 exclusiva</span>
+              <span class="mono text-xs muted">--traer</span>
+            </div>
+            <p class="text-xs"><strong>GPU L4 exclusiva Aethelion</strong> por demanda con <code>--traer &lt;relpath&gt;</code> obligatorio para preservar outputs antes del auto-apagado idle.</p>
+          </div>
+          <div class="man-band is-warn">
+            <div class="man-band-head">
+              <span class="pf-badge pf-badge-warn">Carbon VPS spill</span>
+              <span class="mono text-xs muted">fallback</span>
+            </div>
+            <p class="text-xs"><strong>Carbon VPS spill</strong> para desbordar cargas secundarias cuando la PC local o los carriles GCP están ocupados (configurable por proyecto).</p>
+          </div>
+          <div class="man-band is-ok">
+            <div class="man-band-head">
+              <span class="pf-badge pf-badge-ok">PC Local cgroups</span>
+              <span class="mono text-xs muted">MemorySwapMax=0</span>
+            </div>
+            <p class="text-xs"><strong>PC Local <code>systemd-run</code> cgroups</strong> con <code>CPUQuota</code>, <code>MemoryMax</code> y <code>MemorySwapMax=0</code> para proteger la fluidez del escritorio y el IDE.</p>
+          </div>
+        </div>
+
+        <div class="man-callout text-xs">
+          <strong>Chequeo rápido:</strong> corré <code>~/.local/bin/cc-lease status</code> para inspeccionar leases activos, colas y presupuesto efectivo antes de despachar con <code>~/.local/bin/cc-run</code>.
+        </div>
+      </section>
+
+      <!-- 4. Two balanced wider cards: Command Center Tabs + Claude & Anti-Goodhart -->
       <div id="man-tabs" class="man-two-col">
         <section class="man-card">
-          <div class="pf-box-label">3. Qué hace cada pestaña del Command Center</div>
+          <div class="pf-box-label">4. Qué hace cada pestaña del Command Center</div>
           <div class="man-feature-list">
             <div class="man-feature-row">
               <button type="button" class="man-tab-jump" data-center-view="cards">Fleet</button>
@@ -255,7 +321,7 @@ export function renderManualTabHtml(): string {
         </section>
 
         <section class="man-card">
-          <div class="pf-box-label">4. Calidad Anti-Goodhart y Funciones Nativas de Claude</div>
+          <div class="pf-box-label">5. Calidad Anti-Goodhart y Funciones Nativas de Claude</div>
           <div class="man-feature-list">
             <div class="man-kv-row">
               <strong>Sesión persistente + live steer</strong>
@@ -277,15 +343,15 @@ export function renderManualTabHtml(): string {
         </section>
       </div>
 
-      <!-- 4. Copyable Recipes -->
+      <!-- 5. Copyable Recipes -->
       <section id="man-recipes" class="man-card">
-        <div class="pf-box-label">5. Recetas listas para copiar en cualquier chat de Antigravity</div>
+        <div class="pf-box-label">6. Recetas listas para copiar en cualquier chat de Antigravity</div>
         <div class="man-recipes">${recipesHtml}</div>
       </section>
 
-      <!-- 5. Coexistence Rules -->
+      <!-- 6. Coexistence Rules -->
       <section id="man-rules" class="man-card">
-        <div class="pf-box-label">6. Reglas de oro de convivencia (T3 Code · Codex Desktop · Fravega)</div>
+        <div class="pf-box-label">7. Reglas de oro de convivencia (T3 Code · Codex Desktop · Fravega)</div>
         <div class="man-rules-grid">
           <div class="man-rule">
             <strong>No cortar turnos en vuelo</strong>

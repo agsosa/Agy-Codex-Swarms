@@ -69,7 +69,8 @@ function esc(str: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function modelOptionsFor(
@@ -179,6 +180,9 @@ export function renderSettingsTabHtml(s: SettingsViewState): string {
   const p = s.draft;
   const b = p.bands;
   const avail = s.data?.availableModels;
+  const thresholdInverted = b.criticalThresholdPct >= b.conservationThresholdPct;
+  const effectiveConsPreview = Math.max(5, Math.min(95, Math.round(b.conservationThresholdPct)));
+  const clampedCritPreview = Math.max(1, Math.min(90, effectiveConsPreview - 1));
   const critPct = Math.max(1, Math.min(89, b.criticalThresholdPct));
   const consPct = Math.max(critPct + 1, Math.min(95, b.conservationThresholdPct));
   const consSpan = Math.max(1, consPct - critPct);
@@ -195,7 +199,7 @@ export function renderSettingsTabHtml(s: SettingsViewState): string {
       (rt, idx) => `
       <div class="set-prio-chip">
         <span class="mono muted">#${idx + 1}</span>
-        <strong class="pf-rt-${rt}">${rt.toUpperCase()}</strong>
+        <strong class="pf-rt-${esc(rt)}">${esc(rt.toUpperCase())}</strong>
         <div class="set-prio-btns">
           <button type="button" class="btn btn-ghost btn-sm" data-settings-move-rt="${esc(rt)}" data-dir="-1"${idx === 0 ? ' disabled' : ''} title="Subir prioridad">←</button>
           <button type="button" class="btn btn-ghost btn-sm" data-settings-move-rt="${esc(rt)}" data-dir="1"${idx === p.runtimePriority.length - 1 ? ' disabled' : ''} title="Bajar prioridad">→</button>
@@ -243,7 +247,7 @@ export function renderSettingsTabHtml(s: SettingsViewState): string {
               <option value="enforce"${p.defaultBudgetGuard === 'enforce' ? ' selected' : ''}>enforce (re-rutear / frenar)</option>
             </select>
           </div>
-          <div class="pf-note text-xs" style="margin:8px 0 12px;">${esc(guardDescriptions[p.defaultBudgetGuard])}</div>
+          <div class="pf-note text-xs" style="margin:8px 0 12px;">${esc(guardDescriptions[p.defaultBudgetGuard] ?? '')}</div>
 
           <div class="set-label" style="margin-bottom:6px;">
             <strong>Orden de preferencia en <code>runtime="auto"</code></strong>
@@ -254,11 +258,24 @@ export function renderSettingsTabHtml(s: SettingsViewState): string {
 
         <section class="pf-box">
           <div class="pf-box-label">2. Bandas Automáticas de Cuota (Umbrales en Vivo)</div>
+          <div class="set-band-head">
+            <span class="text-xs muted">Escala de cuota libre (0%–100%)</span>
+            <span class="pf-badge pf-badge-surge mono set-surge-badge" title="Activa PRE_RESET_SURGE cuando queda cuota sin usar cerca del reset">
+              Ventana surge: &lt;= ${b.preResetWindowMins} min · &gt;= ${b.preResetMinRemainingPct}% libre
+            </span>
+          </div>
           <div class="set-band-bar" title="Distribución de bandas según % libre de cuota">
             <div class="set-band-seg is-crit" style="width:${critPct}%;">≤${critPct}% Crítico</div>
             <div class="set-band-seg is-cons" style="width:${consSpan}%;">≤${consPct}% Conservación</div>
             <div class="set-band-seg is-norm" style="width:${normSpan}%;">&gt;${consPct}% Normal</div>
           </div>
+          ${
+            thresholdInverted
+              ? `<div class="pf-warn-banner set-validation-alert text-xs" role="alert">
+                  <strong>Umbrales solapados:</strong> <code>CRITICAL (${b.criticalThresholdPct}%)</code> debe ser menor que <code>CONSERVATION (${b.conservationThresholdPct}%)</code>. Al guardar, el sistema ajusta automáticamente <code>critical &lt; conservation</code> (crítico quedará en <strong>${clampedCritPreview}%</strong>).
+                </div>`
+              : ''
+          }
           <div class="set-num-grid">
             <label class="set-num-item">
               <span class="text-xs"><strong>CONSERVATION</strong> (% libre ≤)</span>
@@ -280,6 +297,13 @@ export function renderSettingsTabHtml(s: SettingsViewState): string {
               <span class="text-xs"><strong>SURGE</strong> (% libre ≥)</span>
               <input class="input set-num-input mono" type="number" min="1" max="95" value="${b.preResetMinRemainingPct}" data-set-num="bands.preResetMinRemainingPct" />
             </label>
+          </div>
+          <div class="pf-note set-cheatsheet text-xs">
+            <strong>Guía rápida de salud:</strong>
+            <code>NORMAL</code> (&gt;${consPct}%) usa matriz normal ·
+            <code>CONSERVATION</code> (≤${consPct}% y &gt;${b.preResetWindowMins}m) limita a ≤${b.conservationMaxActiveWorkers} workers + Step-Down ·
+            <code>CRITICAL</code> (≤${critPct}% y &gt;${b.preResetWindowMins}m) congela no-P0 bajo <code>enforce</code> ·
+            <code>PRE_RESET_SURGE</code> (&lt;=${b.preResetWindowMins}m y &gt;=${b.preResetMinRemainingPct}% libre) prioriza el proveedor antes del reset.
           </div>
         </section>
       </div>

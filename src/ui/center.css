@@ -2870,6 +2870,7 @@ h2 {
   border: 1px solid var(--border);
 }
 
+.pf-metric.is-ok { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
 .pf-metric.is-warn { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
 .pf-metric.is-info { color: var(--accent); background: var(--accent-bg); border-color: transparent; }
 .pf-metric.is-accent { color: var(--violet); background: color-mix(in srgb, var(--violet) 14%, transparent); border-color: transparent; }
@@ -2963,6 +2964,68 @@ h2 {
   background: var(--accent-bg);
   border-color: color-mix(in srgb, var(--accent) 28%, transparent);
   color: var(--accent);
+}
+
+.pf-tag-warn {
+  background: var(--warn-bg);
+  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
+  color: var(--warn);
+}
+
+.pf-billing-panel {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pf-billing-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pf-billing-note {
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--bg-2);
+  border-left: 3px solid var(--warn);
+  color: var(--fg-2);
+}
+
+.pf-billing-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pf-ccrun-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pf-ccrun-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+}
+
+.pf-ccrun-cmd {
+  flex: 1 1 220px;
+  min-width: 0;
+  word-break: break-all;
+  color: var(--fg);
+  user-select: text;
 }
 
 .pf-team-row {
@@ -3237,9 +3300,16 @@ h2 {
 }
 
 .man-band.is-ok { border-left-color: var(--ok); }
+.man-band.is-info { border-left-color: var(--accent); }
 .man-band.is-warn { border-left-color: var(--warn); }
 .man-band.is-surge { border-left-color: var(--violet); }
 .man-band.is-err { border-left-color: var(--err); }
+
+.man-compute-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+  gap: 10px;
+}
 
 .man-band-head {
   display: flex;
@@ -3459,6 +3529,24 @@ h2 {
 .set-prio-btns {
   display: inline-flex;
   gap: 2px;
+}
+
+.set-band-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.set-validation-alert {
+  margin-bottom: 10px;
+}
+
+.set-cheatsheet {
+  margin-top: 10px;
+  line-height: 1.5;
 }
 
 .set-band-bar {
