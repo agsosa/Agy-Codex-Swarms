@@ -1,4 +1,13 @@
-import type { PortfolioFrontManifest, PortfolioSyncResult, SharedComputePolicy } from '../server/portfolio-sync.js';
+import type {
+  PortfolioComputeHealth,
+  PortfolioFrontManifest,
+  PortfolioSyncResult,
+  SharedComputePolicy,
+} from '../server/portfolio-sync.js';
+import type {
+  QuotaRecommendedAction,
+  RuntimeHeadroomForecast,
+} from '../server/quota-policy.js';
 
 export type PortfolioFilter = 'all' | 'ready_to_absorb' | 'triage_worktrees' | 'coexist_inflight' | 'absorbed';
 
@@ -170,6 +179,88 @@ function bandPillClass(band?: string): string {
   return 'pf-badge-muted';
 }
 
+function computeHealthMeta(health: PortfolioComputeHealth['health']): { cls: string; text: string; tone: string } {
+  if (health === 'critical') return { cls: 'pf-badge-err', text: 'CRITICAL', tone: 'is-critical' };
+  if (health === 'degraded') return { cls: 'pf-badge-warn', text: 'DEGRADED', tone: 'is-degraded' };
+  return { cls: 'pf-badge-ok', text: 'HEALTHY', tone: 'is-healthy' };
+}
+
+function renderComputeHealthStrip(ch?: PortfolioComputeHealth): string {
+  if (!ch) return '';
+  const hm = computeHealthMeta(ch.health);
+  const creditsChip =
+    typeof ch.estimatedCreditsRemainingUsd === 'number' && Number.isFinite(ch.estimatedCreditsRemainingUsd)
+      ? `<span class="pf-metric${ch.estimatedCreditsRemainingUsd > 50 ? ' is-ok' : ' is-warn'}">créditos ~$${ch.estimatedCreditsRemainingUsd.toFixed(2)}</span>`
+      : '';
+  const findingText = typeof ch.topFinding === 'string' && ch.topFinding.trim().length > 0 ? ch.topFinding.trim() : '';
+  const findingHtml = findingText
+    ? `<div class="pf-health-finding text-xs"><span class="pf-tag ${ch.health === 'critical' ? 'pf-tag-err' : 'pf-tag-warn'}">${esc(findingText)}</span></div>`
+    : '';
+
+  return `
+    <section class="pf-health-strip ${hm.tone}" data-pf-compute-health="${esc(ch.health)}">
+      <div class="pf-health-head">
+        <div class="pf-health-title">
+          <strong>Salud de Cómputo en Vivo</strong>
+          <span class="pf-badge ${hm.cls}">${hm.text}</span>
+        </div>
+        <button type="button" class="btn btn-sm" data-center-view="resources">Abrir Resources →</button>
+      </div>
+      <div class="pf-front-metrics mono text-xs">
+        <span class="pf-metric${ch.activeHourlyBurnUsd > 0 ? ' is-info' : ''}">live $${ch.activeHourlyBurnUsd.toFixed(2)}/h</span>
+        <span class="pf-metric">mes ${esc(fmtUsd(ch.monthlySpendUsd))}</span>
+        ${creditsChip}
+        <span class="pf-metric${ch.activeLeases > 0 ? ' is-info' : ''}">leases: ${ch.activeLeases}</span>
+        <span class="pf-metric${ch.activeWaiters > 0 ? ' is-warn' : ''}">cola: ${ch.activeWaiters}</span>
+      </div>
+      ${findingHtml}
+    </section>
+  `;
+}
+
+function headroomActionBadgeClass(action: QuotaRecommendedAction): string {
+  if (action === 'SURGE_NOW') return 'pf-badge-surge';
+  if (action === 'PACE_NORMAL') return 'pf-badge-ok';
+  if (action === 'CONSERVE') return 'pf-badge-warn';
+  if (action === 'SWITCH_RUNTIME') return 'pf-badge-err';
+  return 'pf-badge-muted';
+}
+
+function fmtShortHours(hours: number): string {
+  if (!Number.isFinite(hours) || hours <= 0) return '0';
+  if (hours >= 10) return String(Math.round(hours));
+  const rounded = Math.round(hours * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function renderQuotaForecastRow(fc?: RuntimeHeadroomForecast): string {
+  if (!fc || fc.recommendedAction === 'UNKNOWN') return '';
+  const action = fc.recommendedAction;
+  let hint = '';
+  if (action === 'CONSERVE' || action === 'SWITCH_RUNTIME') {
+    if (fc.hoursToExhaustion !== null) {
+      hint = `~${fmtShortHours(fc.hoursToExhaustion)}h tope`;
+    } else if (fc.remainingPercent !== null) {
+      hint = `${Math.round(fc.remainingPercent)}% libre`;
+    }
+  } else if (fc.willExpireUnusedPct !== null && fc.willExpireUnusedPct > 0) {
+    hint = `~${Math.round(fc.willExpireUnusedPct)}% vence`;
+  } else if (fc.band === 'PRE_RESET_SURGE' && fc.remainingPercent !== null) {
+    hint = `~${Math.round(fc.remainingPercent)}% vence`;
+  } else if (fc.hoursToExhaustion !== null) {
+    hint = `~${fmtShortHours(fc.hoursToExhaustion)}h tope`;
+  } else if (fc.remainingPercent !== null) {
+    hint = `${Math.round(fc.remainingPercent)}% libre`;
+  }
+
+  return `
+    <div class="pf-qchip-forecast text-xs" title="${esc(fc.summary)}">
+      <span class="pf-badge ${headroomActionBadgeClass(action)} mono" data-pf-headroom-action="${esc(action)}">${esc(action)}</span>
+      ${hint ? `<span class="mono muted">${esc(hint)}</span>` : ''}
+    </div>
+  `;
+}
+
 export function renderPortfolioTabHtml(s: PortfolioViewState): string {
   if (s.loading && !s.data) {
     return `
@@ -232,11 +323,13 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
     { window?: string; remaining_pct?: number | null; resets_in?: string | null; band?: string; five_hour_remaining_pct?: number | null }
   >;
 
+  const headroomByRt = s.data?.headroomForecast?.runtimes;
   const quotaCards = (['claude', 'gemini', 'codex'] as const)
     .map((rt) => {
       const q = lq[rt];
+      const fc = headroomByRt?.[rt];
       const rem = q?.remaining_pct != null ? `${Math.round(q.remaining_pct)}% libre` : 'sin dato';
-      const band = q?.band ?? 'UNKNOWN';
+      const band = q?.band ?? fc?.band ?? 'UNKNOWN';
       const extra5h = q?.five_hour_remaining_pct != null ? ` · 5h ${Math.round(q.five_hour_remaining_pct)}%` : '';
       const reset = q?.resets_in ? ` · reset ${q.resets_in}` : '';
       return `
@@ -245,11 +338,14 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
             <strong class="pf-qchip-rt pf-rt-${rt}">${rt.toUpperCase()}</strong>
             <span class="pf-badge ${bandPillClass(band)}">${esc(band)}</span>
           </div>
-          <div class="text-xs mono muted">${esc(q?.window ?? '7d')}: ${esc(rem)}${esc(extra5h)}${esc(reset)}</div>
+          <div class="text-xs mono muted">${esc(q?.window ?? fc?.windowLabel ?? '7d')}: ${esc(rem)}${esc(extra5h)}${esc(reset)}</div>
+          ${renderQuotaForecastRow(fc)}
         </div>
       `;
     })
     .join('');
+
+  const computeHealthHtml = renderComputeHealthStrip(s.data?.computeHealth);
 
   const listHtml = filtered
     .map((f) => {
@@ -434,6 +530,8 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
           <span class="text-xs muted">${cp ? `${cp.cpu_vm_total_vcpu} vCPU CPU + ${cp.gpu_reserved_vcpu} vCPU GPU · ${typeof billing?.credits_remaining_usd === 'number' && Number.isFinite(billing.credits_remaining_usd) ? `${esc(fmtUsd(billing.credits_remaining_usd))} créd.` : 'solo créditos'}` : 'Absorción pausada por decisión tuya'}</span>
         </div>
       </div>
+
+      ${computeHealthHtml}
 
       <div class="pf-quota-row">${quotaCards}</div>
 
