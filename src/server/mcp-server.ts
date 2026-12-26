@@ -14,9 +14,15 @@ import { inferArtifactKind, isReservedChannel } from './board-store.js';
 import { SwarmOrchestrator } from './orchestrator.js';
 import {
   DEFAULT_QUOTA_POLICY,
+  forecastFleetHeadroom,
   formatQuotaPostureLines,
   type QuotaPolicyConfig,
 } from './quota-policy.js';
+import {
+  buildComputeDoctorReport,
+  formatBurnSummaryLine,
+  formatComputeDoctorReport,
+} from './compute-analytics.js';
 import { loadOrSyncPortfolio } from './portfolio-sync.js';
 import { ALL_LEASE_POOLS, type ComputeProfile, type LeasePoolName } from './compute-store.js';
 import { assertNoUnknownKeys } from './schema-strict.js';
@@ -224,6 +230,34 @@ function fmtDurationShort(sec: number | null): string {
   return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
 }
 
+function formatHeadroomForecastLine(
+  quota: SwarmSnapshot['quota'],
+  policy?: QuotaPolicyConfig,
+): string | null {
+  if (!quota) return null;
+  const fleet = forecastFleetHeadroom(quota, policy);
+  const parts: string[] = [];
+  for (const rt of fleet.rankedRuntimes) {
+    const f = fleet.runtimes[rt];
+    if (f.recommendedAction === 'UNKNOWN') continue;
+    let detail = '';
+    if (
+      (f.recommendedAction === 'CONSERVE' || f.recommendedAction === 'SWITCH_RUNTIME') &&
+      f.hoursToExhaustion !== null
+    ) {
+      detail = ` (~${f.hoursToExhaustion}h to cap)`;
+    } else if (f.willExpireUnusedPct !== null) {
+      detail = ` (~${Math.round(f.willExpireUnusedPct)}% unused at reset)`;
+    } else if (f.hoursToExhaustion !== null) {
+      detail = ` (~${f.hoursToExhaustion}h to cap)`;
+    }
+    parts.push(`${rt}=${f.recommendedAction}${detail}`);
+  }
+  if (parts.length === 0) return null;
+  const best = fleet.recommendedRuntime ? ` [best: ${fleet.recommendedRuntime}]` : '';
+  return `Headroom forecast: ${parts.join(' | ')}${best}`;
+}
+
 function summarizeQuotaLine(snap: SwarmSnapshot, policy?: QuotaPolicyConfig): string | null {
   const q = snap.quota;
   if (!q) return null;
@@ -246,7 +280,8 @@ function summarizeQuotaLine(snap: SwarmSnapshot, policy?: QuotaPolicyConfig): st
   ].filter(Boolean) as string[];
   if (rows.length === 0) return null;
   const postureLines = formatQuotaPostureLines(q, policy);
-  return [`Quota — ${rows.join(' || ')}`, ...postureLines].join('\n');
+  const forecastLine = formatHeadroomForecastLine(q, policy);
+  return [`Quota — ${rows.join(' || ')}`, ...postureLines, ...(forecastLine ? [forecastLine] : [])].join('\n');
 }
 
 function artifactLabel(a: SwarmArtifact): string {
@@ -285,7 +320,9 @@ function summarizeSnapshotForModel(snap: SwarmSnapshot, opts: StatusOptions, pol
       compact ? null : claude,
       fleet ? `${snap.swarms.length} total swarm(s)` : null,
     ].filter(Boolean);
-    return `No active Codex swarm selected${info.length ? ' (' + info.join(', ') + ')' : ''}. Call codex_swarm_init to start one.`;
+    const base = `No active Codex swarm selected${info.length ? ' (' + info.join(', ') + ')' : ''}. Call codex_swarm_init to start one.`;
+    const quotaLine = compact ? null : summarizeQuotaLine(snap, policy);
+    return quotaLine ? `${base}\n${quotaLine}` : base;
   }
   const live = snap.swarm.members.filter(m => !m.killed && m.status !== 'killed');
   const active = live.filter(m => m.status === 'working' || m.status === 'starting').length;
@@ -1241,6 +1278,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
         let briefPosts: Awaited<ReturnType<typeof orchestrator.spawnWorkers>>['briefPosts'];
         let ownershipWarnings: string[];
         let budgetWarnings: string[] = [];
+        let routingReasons: string[] = [];
         let batchErrors: string[] = [];
 
         if (args.batch && args.batch.length > 0) {
@@ -1310,7 +1348,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
               contracts: item.contracts ?? defaults.contracts,
             })),
           );
-          ({ swarm, spawned, briefPosts, ownershipWarnings, budgetWarnings, errors: batchErrors } = res);
+          ({ swarm, spawned, briefPosts, ownershipWarnings, budgetWarnings, routingReasons, errors: batchErrors } = res);
         } else {
           const name = required(args.name, 'name', 'codex_swarm_add');
           const brief = required(args.brief, 'brief', 'codex_swarm_add');
@@ -1350,6 +1388,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
             tasks: args.tasks,
           });
           ({ swarm, spawned, briefPosts, ownershipWarnings, budgetWarnings } = res);
+          if (res.routingReason) routingReasons = [res.routingReason];
         }
 
         const head = orchestrator.store.getHeadSeq(swarm.id);
@@ -1359,6 +1398,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
             (m) =>
               `- @${m.name} | ${m.tier} | ${m.runtime} | model=${m.model} (${m.effort}${m.serviceTier === 'fast' ? ', fast' : ''}) | sandbox=${m.sandbox}${m.branchName ? ` | branch=${m.branchName}` : ''} | thread=${m.threadId}`,
           ),
+          ...routingReasons.map((r) => `Routing: ${r}`),
           ...ownershipWarnings.map((w) => `Ownership warning: ${w}`),
           ...budgetWarnings.map((w) => `Budget guard: ${w}`),
           ...batchErrors.map((e) => `Spawn error: ${e}`),
@@ -1378,6 +1418,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           spawned,
           briefPosts,
           ownershipWarnings,
+          ...(routingReasons.length ? { routingReasons } : {}),
           ...(budgetWarnings.length ? { budgetWarnings } : {}),
           ...(batchErrors.length ? { errors: batchErrors } : {}),
         });
@@ -2657,9 +2698,9 @@ export function createAgyCodexSwarmsMcpServer(opts: {
     {
       title: 'Global Compute Resources & Leases',
       description:
-        'Inspect live PC + Google Cloud CPU/GPU + VPS telemetry, ask the central compute router where a project should run a workload (light|heavy-cpu|heavy-gpu|auto), or acquire/release cross-project global leases shared with T3 Code and Codex Desktop.',
+        'Inspect live PC + Google Cloud CPU/GPU + VPS telemetry, run compute doctor diagnostics (burn/runway, idle VMs, swap/disk/queues), ask the central compute router where a project should run a workload (light|heavy-cpu|heavy-gpu|auto), or acquire/release cross-project global leases shared with T3 Code and Codex Desktop.',
       inputSchema: strictInput({
-        action: z.enum(['status', 'route', 'acquire', 'release']).optional().describe('Action (default "status").'),
+        action: z.enum(['status', 'route', 'acquire', 'release', 'doctor']).optional().describe('Action (default "status"). Use "doctor" for compute burn/runway and idle-VM/budget diagnostics.'),
         project: z.string().optional().describe('Project slug (e.g. "brielu", "mmorpg-assets-3d", "bay9", "fabricas-kernel", "investigaciones").'),
         profile: z.enum(['light', 'heavy-cpu', 'heavy-gpu', 'auto']).optional().describe('Workload profile for action="route".'),
         pool: z.enum(['local-build', 'local-browser', 'local-gpu', 'gcp-cpu', 'gcp-gpu', 'vps']).optional().describe('Global lease pool for action="acquire".'),
@@ -2672,6 +2713,10 @@ export function createAgyCodexSwarmsMcpServer(opts: {
     async (args) => {
       try {
         const act = args.action ?? 'status';
+        if (act === 'doctor') {
+          const report = buildComputeDoctorReport(orchestrator.compute.getSnapshot());
+          return okJson(formatComputeDoctorReport(report), report as unknown as Record<string, unknown>);
+        }
         if (act === 'route') {
           const project = required(args.project, 'project', 'codex_swarm_resources(route)');
           const rec = orchestrator.compute.recommendRoute(project, (args.profile ?? 'auto') as ComputeProfile);
@@ -2718,6 +2763,13 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           return `- ${p}: ${st.used}/${st.capacity}${st.holders.length ? ` (${st.holders.join(', ')})` : ''}`;
         });
         const bg = snap.budgetGuard;
+        const doctorReport = buildComputeDoctorReport(snap);
+        const critCount = doctorReport.findings.filter((f) => f.severity === 'critical').length;
+        const warnCount = doctorReport.findings.filter((f) => f.severity === 'warn').length;
+        const topCodes = doctorReport.findings
+          .filter((f) => f.severity === 'critical' || f.severity === 'warn')
+          .slice(0, 3)
+          .map((f) => f.code);
         const promoSummary =
           bg.promoEnabled && bg.estimatedCreditsRemainingUsd !== null && bg.safeCreditsSpendableNowUsd !== null
             ? ` | Promo: ~USD ${bg.estimatedCreditsRemainingUsd.toFixed(2)} rest. (utilizable USD ${bg.safeCreditsSpendableNowUsd.toFixed(2)}${bg.expiresAt ? `, vence ${bg.expiresAt}` : ''})`
@@ -2727,6 +2779,8 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           `GCP CPU (${cl.gcpCpu.name}): ${cl.gcpCpu.status} (${cl.gcpCpu.vcpu ?? '?'} vCPU, ${cl.gcpCpu.zone ?? '?'}, $${cl.gcpCpu.rateUsdPerHour ?? '?'}/h) | requesters: ${cl.gcpCpu.activeRequesters.join(', ') || 'none'}`,
           `GCP GPU (${cl.gcpGpu.name}): ${cl.gcpGpu.status} (L4, ${cl.gcpGpu.zone ?? '?'}, $${cl.gcpGpu.rateUsdPerHour ?? '?'}/h)`,
           `Cloud Budget (${cl.monthlyMonthKey}): USD ${cl.monthlySpendUsd.toFixed(2)} / USD ${snap.config.cloudBudget.monthlyCapUsd} (hard stop ef. $${bg.effectiveMonthlyHardStopUsd.toFixed(2)}, credits-only)${promoSummary} | VPS: ${cl.vps.paused ? 'paused' : 'ready'}`,
+          `Burn/Runway: ${formatBurnSummaryLine(doctorReport.burn)}`,
+          `Doctor [${doctorReport.health.toUpperCase()}]: ${critCount} critical, ${warnCount} warn${topCodes.length ? ` (${topCodes.join(', ')})` : ''}`,
           'Global Lease Pools:',
           ...poolLines,
         ].join('\n');

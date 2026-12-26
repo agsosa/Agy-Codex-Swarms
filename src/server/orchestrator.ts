@@ -1447,6 +1447,7 @@ export class SwarmOrchestrator extends EventEmitter {
     briefPosts: BoardMessage[];
     ownershipWarnings: string[];
     budgetWarnings: string[];
+    routingReason?: string;
   }> {
     const tier = opts.tier ?? 'worker';
     if (tier === 'coordinator') throw new Error('Cannot spawn another coordinator.');
@@ -1484,6 +1485,7 @@ export class SwarmOrchestrator extends EventEmitter {
     let resolvedModelInput = opts.model?.trim() || undefined;
     let resolvedEffortInput = opts.effort?.trim() || undefined;
     let budgetWarnings: string[] = [];
+    let routingReason: string | undefined;
 
     if (opts.runtime === 'auto' || opts.modelTier !== undefined || effectiveBudgetGuard !== 'off') {
       const availSet = new Set<WorkerRuntime>(
@@ -1498,8 +1500,13 @@ export class SwarmOrchestrator extends EventEmitter {
         availSet.add('gemini');
         availSet.add('claude');
       }
+      const quotaSnap = this.quota.getSnapshot();
+      const posture = evaluateQuotaPosture(quotaSnap, activePolicy);
+      const enableSurgeBonus =
+        opts.modelTier !== undefined && posture.surgeRuntimes.some((rt) => availSet.has(rt));
+
       const decision = resolveAutoRoutingAndBudget({
-        quota: this.quota.getSnapshot(),
+        quota: quotaSnap,
         availableRuntimes: [...availSet],
         requestedRuntime: opts.runtime,
         requestedModel: resolvedModelInput,
@@ -1515,6 +1522,7 @@ export class SwarmOrchestrator extends EventEmitter {
         priority: opts.priority,
         inferredRuntime,
         policy: activePolicy,
+        surgeBonus: enableSurgeBonus,
       });
       if (decision.blockedReason) {
         throw new Error(decision.blockedReason);
@@ -1523,8 +1531,13 @@ export class SwarmOrchestrator extends EventEmitter {
       resolvedModelInput = decision.model ?? resolvedModelInput;
       resolvedEffortInput = decision.effort ?? resolvedEffortInput;
       budgetWarnings = decision.warnings;
-      if (budgetWarnings.length > 0) {
-        this.store.appendMessage(swarm.id, 'system', budgetWarnings.join(' | ').slice(0, 1200), 'system');
+      routingReason = decision.reason;
+      const notices = [...budgetWarnings];
+      if (routingReason && posture.runtimes[runtime]?.band === 'PRE_RESET_SURGE') {
+        notices.push(routingReason);
+      }
+      if (notices.length > 0) {
+        this.store.appendMessage(swarm.id, 'system', notices.join(' | ').slice(0, 1200), 'system');
       }
     }
 
@@ -1767,6 +1780,7 @@ export class SwarmOrchestrator extends EventEmitter {
             time: new Date().toISOString(),
             kind: 'system',
             summary: `Spawned ${model} (effort=${effort}, sandbox=${sandbox}, wake=${wakeMode}${member.branchName ? `, branch=${member.branchName}` : ''})`,
+            ...(routingReason ? { detail: routingReason } : {}),
           });
 
           const assignment = [
@@ -1822,7 +1836,7 @@ export class SwarmOrchestrator extends EventEmitter {
       throw new Error(errors.join('; '));
     }
 
-    return { swarm, spawned, briefPosts, ownershipWarnings, budgetWarnings };
+    return { swarm, spawned, briefPosts, ownershipWarnings, budgetWarnings, ...(routingReason ? { routingReason } : {}) };
   }
 
   async spawnWorkerBatch(items: SpawnWorkerOptions[]): Promise<{
@@ -1831,6 +1845,7 @@ export class SwarmOrchestrator extends EventEmitter {
     briefPosts: BoardMessage[];
     ownershipWarnings: string[];
     budgetWarnings: string[];
+    routingReasons: string[];
     errors: string[];
   }> {
     if (items.length === 0) throw new Error('batch must contain at least one worker definition.');
@@ -1859,6 +1874,7 @@ export class SwarmOrchestrator extends EventEmitter {
     const briefPosts: BoardMessage[] = [];
     const warnings = new Set<string>(batchConflicts);
     const budgetWarnings: string[] = [];
+    const routingReasons: string[] = [];
     const errors: string[] = [];
     for (const r of settled) {
       if (r.status === 'fulfilled') {
@@ -1866,6 +1882,7 @@ export class SwarmOrchestrator extends EventEmitter {
         briefPosts.push(...r.value.briefPosts);
         for (const w of r.value.ownershipWarnings) warnings.add(w);
         for (const bw of r.value.budgetWarnings) budgetWarnings.push(bw);
+        if (r.value.routingReason) routingReasons.push(r.value.routingReason);
       } else {
         errors.push((r.reason as Error)?.message ?? String(r.reason));
       }
@@ -1873,7 +1890,7 @@ export class SwarmOrchestrator extends EventEmitter {
     if (spawned.length === 0 && errors.length > 0) {
       throw new Error(errors.join('; '));
     }
-    return { swarm, spawned, briefPosts, ownershipWarnings: [...warnings], budgetWarnings, errors };
+    return { swarm, spawned, briefPosts, ownershipWarnings: [...warnings], budgetWarnings, routingReasons, errors };
   }
 
   listLocks(swarmId?: string) {
