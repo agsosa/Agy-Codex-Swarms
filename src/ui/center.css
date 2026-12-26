@@ -2760,6 +2760,52 @@ h2 {
   gap: 8px;
 }
 
+.pf-qchip-forecast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--border);
+}
+
+.pf-health-strip {
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: 10px;
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pf-health-strip.is-healthy { border-left-color: var(--ok); }
+.pf-health-strip.is-degraded { border-left-color: var(--warn); }
+.pf-health-strip.is-critical { border-left-color: var(--err); }
+
+.pf-health-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pf-health-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pf-health-finding {
+  display: flex;
+  flex-wrap: wrap;
+}
+
 .pf-qchip-rt {
   font-size: 11.5px;
   letter-spacing: 0.04em;
@@ -3006,6 +3052,12 @@ h2 {
   background: var(--warn-bg);
   border-color: color-mix(in srgb, var(--warn) 32%, transparent);
   color: var(--warn);
+}
+
+.pf-tag-err {
+  background: var(--err-bg);
+  border-color: color-mix(in srgb, var(--err) 35%, transparent);
+  color: var(--err);
 }
 
 .pf-billing-panel {

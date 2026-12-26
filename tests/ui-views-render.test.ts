@@ -25,7 +25,10 @@ import {
   renderUsageTabHtml,
   type UsageViewState,
 } from '../src/ui/usage-charts.js';
-import { DEFAULT_QUOTA_POLICY } from '../src/server/quota-policy.js';
+import {
+  DEFAULT_QUOTA_POLICY,
+  type FleetHeadroomForecast,
+} from '../src/server/quota-policy.js';
 import {
   DEFAULT_COMPUTE_CONFIG,
   type ComputeSnapshot,
@@ -1170,4 +1173,235 @@ test('renderUsageTabHtml escapes XSS payloads in error banners, plan labels, and
   assertNoRawXss(html);
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.match(html, /&quot; onmouseover=&quot;alert\(2\)/);
+});
+
+// ============================================================================
+// 7. Portfolio Compute Health Strip & Quota Headroom Forecast Tests
+// ============================================================================
+
+function makeFleetHeadroomFixture(
+  overrides?: Partial<FleetHeadroomForecast['runtimes']>,
+): FleetHeadroomForecast {
+  const runtimes: FleetHeadroomForecast['runtimes'] = {
+    claude: {
+      runtime: 'claude',
+      band: 'NORMAL_OPTIMIZED',
+      windowLabel: '7d',
+      remainingPercent: 58,
+      secondsUntilReset: 4 * 86_400,
+      hourlyBurnRate: 0.4,
+      willExpireUnusedPct: 18,
+      hoursToExhaustion: 145,
+      recommendedAction: 'PACE_NORMAL',
+      surgeReadinessScore: 60,
+      summary: 'claude 7d: 58% left at 0.4%/h — PACE_NORMAL (score 60/100).',
+    },
+    gemini: {
+      runtime: 'gemini',
+      band: 'PRE_RESET_SURGE',
+      windowLabel: '7d',
+      remainingPercent: 28,
+      secondsUntilReset: 3600,
+      hourlyBurnRate: 3,
+      willExpireUnusedPct: 25,
+      hoursToExhaustion: 9.3,
+      recommendedAction: 'SURGE_NOW',
+      surgeReadinessScore: 95,
+      summary: 'gemini 7d: 28% left resetting in 60m (~25% expiring unused) — SURGE_NOW (score 95/100).',
+    },
+    codex: {
+      runtime: 'codex',
+      band: 'CRITICAL_SURVIVAL_MODE',
+      windowLabel: '7d',
+      remainingPercent: 14,
+      secondsUntilReset: 5 * 86_400,
+      hourlyBurnRate: 4,
+      willExpireUnusedPct: 0,
+      hoursToExhaustion: 3.5,
+      recommendedAction: 'SWITCH_RUNTIME',
+      surgeReadinessScore: 8,
+      summary: 'codex 7d: 14% left (exhausts in ~3.5h) — SWITCH_RUNTIME (score 8/100).',
+    },
+    ...overrides,
+  };
+  return {
+    runtimes,
+    rankedRuntimes: ['gemini', 'claude', 'codex'],
+    recommendedRuntime: 'gemini',
+    surgeCandidates: ['gemini'],
+    avoidRuntimes: ['codex'],
+    summary: 'Best runtime: gemini (SURGE_NOW, score 95/100).',
+  };
+}
+
+test('renderPortfolioTabHtml renders computeHealth across healthy, degraded, critical, and absent states', () => {
+  // Absent computeHealth omits strip cleanly
+  const baseHtml = renderPortfolioTabHtml({
+    ...createInitialPortfolioState(),
+    data: makePortfolioResult(),
+  });
+  assert.equal(baseHtml.includes('Salud de Cómputo en Vivo'), false);
+
+  // HEALTHY state
+  const healthyData = makePortfolioResult();
+  healthyData.computeHealth = {
+    health: 'healthy',
+    activeHourlyBurnUsd: 0,
+    monthlySpendUsd: 18.5,
+    estimatedCreditsRemainingUsd: 253.24,
+    activeLeases: 1,
+    activeWaiters: 0,
+  };
+  const healthyHtml = renderPortfolioTabHtml({
+    ...createInitialPortfolioState(),
+    data: healthyData,
+  });
+  assert.match(healthyHtml, /Salud de Cómputo en Vivo/);
+  assert.match(healthyHtml, /data-pf-compute-health="healthy"/);
+  assert.match(healthyHtml, /pf-badge-ok">HEALTHY<\/span>/);
+  assert.match(healthyHtml, /live \$0\.00\/h/);
+  assert.match(healthyHtml, /mes USD 18\.50/);
+  assert.match(healthyHtml, /créditos ~\$253\.24/);
+  assert.match(healthyHtml, /leases: 1/);
+  assert.match(healthyHtml, /cola: 0/);
+  assert.match(healthyHtml, /data-center-view="resources">Abrir Resources →<\/button>/);
+  assert.equal(healthyHtml.includes('pf-health-finding'), false);
+
+  // DEGRADED state with null promo credits & topFinding warning pill
+  const degradedData = makePortfolioResult();
+  degradedData.computeHealth = {
+    health: 'degraded',
+    activeHourlyBurnUsd: 0.85,
+    monthlySpendUsd: 92.1,
+    estimatedCreditsRemainingUsd: null,
+    activeLeases: 2,
+    activeWaiters: 1,
+    topFinding: '[WARN] IDLE_GPU_VM_BURNING — Idle GCP GPU VM is running',
+  };
+  const degradedHtml = renderPortfolioTabHtml({
+    ...createInitialPortfolioState(),
+    data: degradedData,
+  });
+  assert.match(degradedHtml, /data-pf-compute-health="degraded"/);
+  assert.match(degradedHtml, /pf-badge-warn">DEGRADED<\/span>/);
+  assert.match(degradedHtml, /live \$0\.85\/h/);
+  assert.equal(degradedHtml.includes('créditos ~$'), false);
+  assert.match(degradedHtml, /leases: 2/);
+  assert.match(degradedHtml, /cola: 1/);
+  assert.match(degradedHtml, /pf-tag-warn">\[WARN\] IDLE_GPU_VM_BURNING/);
+
+  // CRITICAL state with critical topFinding pill
+  const criticalData = makePortfolioResult();
+  criticalData.computeHealth = {
+    health: 'critical',
+    activeHourlyBurnUsd: 1.49,
+    monthlySpendUsd: 190.0,
+    estimatedCreditsRemainingUsd: 12.5,
+    activeLeases: 0,
+    activeWaiters: 3,
+    topFinding: '[CRITICAL] BUDGET_HARD_STOP_HIT — Cloud budget hard stop is active',
+  };
+  const criticalHtml = renderPortfolioTabHtml({
+    ...createInitialPortfolioState(),
+    data: criticalData,
+  });
+  assert.match(criticalHtml, /data-pf-compute-health="critical"/);
+  assert.match(criticalHtml, /pf-badge-err">CRITICAL<\/span>/);
+  assert.match(criticalHtml, /pf-tag-err">\[CRITICAL\] BUDGET_HARD_STOP_HIT/);
+});
+
+test('renderPortfolioTabHtml renders per-runtime headroomForecast badges and short hints', () => {
+  const data = makePortfolioResult();
+  data.headroomForecast = makeFleetHeadroomFixture();
+  const html = renderPortfolioTabHtml({
+    ...createInitialPortfolioState(),
+    data,
+  });
+
+  assert.match(html, /data-pf-headroom-action="SURGE_NOW"/);
+  assert.match(html, /~25% vence/);
+  assert.match(html, /data-pf-headroom-action="PACE_NORMAL"/);
+  assert.match(html, /~18% vence/);
+  assert.match(html, /data-pf-headroom-action="SWITCH_RUNTIME"/);
+  assert.match(html, /~3\.5h tope/);
+
+  // Verify CONSERVE action + UNKNOWN omission
+  const data2 = makePortfolioResult();
+  data2.headroomForecast = makeFleetHeadroomFixture({
+    codex: {
+      runtime: 'codex',
+      band: 'CONSERVATION_MODE',
+      windowLabel: '7d',
+      remainingPercent: 28,
+      secondsUntilReset: 48 * 3600,
+      hourlyBurnRate: 2,
+      willExpireUnusedPct: 0,
+      hoursToExhaustion: 14,
+      recommendedAction: 'CONSERVE',
+      surgeReadinessScore: 28,
+      summary: 'codex 7d: 28% left (exhausts in ~14h) — CONSERVE (score 28/100).',
+    },
+    gemini: {
+      runtime: 'gemini',
+      band: 'UNKNOWN',
+      windowLabel: null,
+      remainingPercent: null,
+      secondsUntilReset: null,
+      hourlyBurnRate: null,
+      willExpireUnusedPct: null,
+      hoursToExhaustion: null,
+      recommendedAction: 'UNKNOWN',
+      surgeReadinessScore: 40,
+      summary: 'gemini: unavailable',
+    },
+  });
+  const html2 = renderPortfolioTabHtml({
+    ...createInitialPortfolioState(),
+    data: data2,
+  });
+  assert.match(html2, /data-pf-headroom-action="CONSERVE"/);
+  assert.match(html2, /~14h tope/);
+  const actionCount = (html2.match(/data-pf-headroom-action="/g) ?? []).length;
+  assert.equal(actionCount, 2, 'UNKNOWN runtime must not render a forecast action badge');
+});
+
+test('renderPortfolioTabHtml escapes XSS payloads inside computeHealth.topFinding and headroomForecast summaries', () => {
+  const data = makePortfolioResult();
+  data.computeHealth = {
+    health: 'critical',
+    activeHourlyBurnUsd: 0.9,
+    monthlySpendUsd: 195,
+    estimatedCreditsRemainingUsd: 10,
+    activeLeases: 1,
+    activeWaiters: 2,
+    topFinding: `Top finding ${XSS_SCRIPT} ${XSS_ATTR}`,
+  };
+  data.headroomForecast = makeFleetHeadroomFixture({
+    gemini: {
+      runtime: 'gemini',
+      band: 'PRE_RESET_SURGE',
+      windowLabel: `7d ${XSS_SCRIPT} ${XSS_ATTR}`,
+      remainingPercent: 30,
+      secondsUntilReset: 1800,
+      hourlyBurnRate: 2,
+      willExpireUnusedPct: 29,
+      hoursToExhaustion: 15,
+      recommendedAction: 'SURGE_NOW',
+      surgeReadinessScore: 98,
+      summary: `Forecast summary ${XSS_SCRIPT} ${XSS_ATTR}`,
+    },
+  });
+  // Clear manifest live_quota_snapshot for gemini so windowLabel fallback is exercised too
+  if (data.manifest?.live_quota_snapshot) {
+    delete data.manifest.live_quota_snapshot.gemini;
+  }
+
+  const html = renderPortfolioTabHtml({
+    ...createInitialPortfolioState(),
+    data,
+  });
+
+  assertNoRawXss(html);
+  assert.match(html, /Top finding &lt;script&gt;alert\(1\)&lt;\/script&gt; &quot; onmouseover=&quot;alert\(2\)/);
+  assert.match(html, /Forecast summary &lt;script&gt;alert\(1\)&lt;\/script&gt; &quot; onmouseover=&quot;alert\(2\)/);
 });
