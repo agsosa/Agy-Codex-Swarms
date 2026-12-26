@@ -18,6 +18,7 @@ import {
   type QuotaPolicyConfig,
 } from './quota-policy.js';
 import { loadOrSyncPortfolio } from './portfolio-sync.js';
+import { ALL_LEASE_POOLS, type ComputeProfile, type LeasePoolName } from './compute-store.js';
 import { assertNoUnknownKeys } from './schema-strict.js';
 import type { BoardMessage, SwarmArtifact, SwarmMember, SwarmSnapshot, WorkerEvent } from './types.js';
 import type { WorktreeDiffResult } from './worktree-manager.js';
@@ -2652,6 +2653,86 @@ export function createAgyCodexSwarmsMcpServer(opts: {
   );
 
   server.registerTool(
+    'codex_swarm_resources',
+    {
+      title: 'Global Compute Resources & Leases',
+      description:
+        'Inspect live PC + Google Cloud CPU/GPU + VPS telemetry, ask the central compute router where a project should run a workload (light|heavy-cpu|heavy-gpu|auto), or acquire/release cross-project global leases shared with T3 Code and Codex Desktop.',
+      inputSchema: strictInput({
+        action: z.enum(['status', 'route', 'acquire', 'release']).optional().describe('Action (default "status").'),
+        project: z.string().optional().describe('Project slug (e.g. "brielu", "mmorpg-assets-3d", "bay9", "fabricas-kernel", "investigaciones").'),
+        profile: z.enum(['light', 'heavy-cpu', 'heavy-gpu', 'auto']).optional().describe('Workload profile for action="route".'),
+        pool: z.enum(['local-build', 'local-browser', 'local-gpu', 'gcp-cpu', 'gcp-gpu', 'vps']).optional().describe('Global lease pool for action="acquire".'),
+        holder: z.string().optional().describe('Short label for the lease holder (e.g. "bay9-build").'),
+        command: z.string().optional().describe('Optional command summary attached to the lease.'),
+        ttl_seconds: z.number().int().min(30).max(86400).optional().describe('Lease TTL in seconds (default 1800).'),
+        lease_id: z.string().optional().describe('Lease ID or holder name to release for action="release".'),
+      }),
+    },
+    async (args) => {
+      try {
+        const act = args.action ?? 'status';
+        if (act === 'route') {
+          const project = required(args.project, 'project', 'codex_swarm_resources(route)');
+          const rec = orchestrator.compute.recommendRoute(project, (args.profile ?? 'auto') as ComputeProfile);
+          const lines = [
+            `Route for ${rec.project} (${rec.profile}) → ${rec.target} [pool=${rec.pool} ${rec.poolUsed}/${rec.poolCapacity}, allowed=${rec.allowed}]`,
+            `Reason: ${rec.reason}`,
+            ...rec.warnings.map((w) => `Warning: ${w}`),
+            `Suggested command: ${rec.suggestedPrefix}`,
+          ];
+          return okJson(lines.join('\n'), rec as unknown as Record<string, unknown>);
+        }
+        if (act === 'acquire') {
+          const pool = required(args.pool, 'pool', 'codex_swarm_resources(acquire)') as LeasePoolName;
+          const project = args.project?.trim() || 'general';
+          const holder = args.holder?.trim() || 'coordinator';
+          const res = orchestrator.compute.acquireLease({
+            pool,
+            project,
+            holder,
+            tool: 'antigravity',
+            command: args.command,
+            ttlSeconds: args.ttl_seconds,
+          });
+          return okJson(
+            res.acquired && res.lease
+              ? `Acquired global lease ${res.lease.id} on ${pool} for ${project}/${holder} (expires ${res.lease.expiresAt}).`
+              : `Could not acquire ${pool}: ${res.reason}`,
+            res as unknown as Record<string, unknown>,
+          );
+        }
+        if (act === 'release') {
+          const id = required(args.lease_id ?? args.holder, 'lease_id', 'codex_swarm_resources(release)');
+          const res = orchestrator.compute.releaseLease(id);
+          return okJson(
+            res.released ? `Released ${res.count} global compute lease(s) matching "${id}".` : `No active lease matching "${id}".`,
+            res as unknown as Record<string, unknown>,
+          );
+        }
+        const snap = orchestrator.compute.getSnapshot();
+        const pc = snap.localPc;
+        const cl = snap.cloud;
+        const poolLines = ALL_LEASE_POOLS.map((p) => {
+          const st = snap.poolStatus[p];
+          return `- ${p}: ${st.used}/${st.capacity}${st.holders.length ? ` (${st.holders.join(', ')})` : ''}`;
+        });
+        const text = [
+          `PC Local [${pc.pressure}]: ${pc.cpuCount} CPUs (load ${pc.load1m}) | RAM ${pc.memUsedGb}/${pc.memTotalGb} GiB (avail ${pc.memAvailableGb} GiB) | Swap ${pc.swapUsedPct}% | Disk ${pc.diskFreeGb} GB free${pc.gpu ? ` | GPU ${pc.gpu.name} ${pc.gpu.memoryUsedMb}/${pc.gpu.memoryTotalMb} MiB (${pc.gpu.utilizationPct}%)` : ''}`,
+          `GCP CPU (${cl.gcpCpu.name}): ${cl.gcpCpu.status} (${cl.gcpCpu.vcpu ?? '?'} vCPU, ${cl.gcpCpu.zone ?? '?'}, $${cl.gcpCpu.rateUsdPerHour ?? '?'}/h) | requesters: ${cl.gcpCpu.activeRequesters.join(', ') || 'none'}`,
+          `GCP GPU (${cl.gcpGpu.name}): ${cl.gcpGpu.status} (L4, ${cl.gcpGpu.zone ?? '?'}, $${cl.gcpGpu.rateUsdPerHour ?? '?'}/h)`,
+          `Cloud Budget (${cl.monthlyMonthKey}): USD ${cl.monthlySpendUsd} / USD ${snap.config.cloudBudget.monthlyCapUsd} (hard stop $${snap.config.cloudBudget.hardStopUsd}, credits-only) | VPS: ${cl.vps.paused ? 'paused' : 'ready'}`,
+          'Global Lease Pools:',
+          ...poolLines,
+        ].join('\n');
+        return okJson(text, snap as unknown as Record<string, unknown>, MAX_MCP_UI_RESPONSE_BYTES);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
     'ui_policy',
     {
       title: 'UI Routing & Quota Policy Settings',
@@ -2694,6 +2775,36 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           filePath: orchestrator.policy.filePath,
           availableModels,
         });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ui_compute',
+    {
+      title: 'UI Global Compute Resources',
+      description: 'App-only tool for the Command Center Resources tab: live PC + GCP + VPS telemetry, compute.json editor, and global lease management.',
+      inputSchema: {
+        action: z.enum(['get', 'save', 'reset', 'release_lease']).optional(),
+        config: z.record(z.unknown()).optional(),
+        lease_id: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const act = args.action ?? 'get';
+        if (act === 'save' && args.config) {
+          orchestrator.compute.updateConfig(args.config);
+        } else if (act === 'reset') {
+          orchestrator.compute.resetConfig();
+        } else if (act === 'release_lease' && args.lease_id) {
+          orchestrator.compute.releaseLease(args.lease_id);
+        }
+        const snap = orchestrator.compute.getSnapshot();
+        return okJson('ok', snap as unknown as Record<string, unknown>, MAX_MCP_UI_RESPONSE_BYTES);
       } catch (err) {
         return errResult(err);
       }

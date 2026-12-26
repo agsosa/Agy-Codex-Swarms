@@ -66,7 +66,7 @@ function fixture(t: TestContext) {
   for (const file of [
     'plugin/sidecars/board/main.mjs',
     'dist/server/index.mjs', 'dist/server/worker-bridge-mcp.mjs', 'dist/server/wait-watcher.mjs',
-    'dist/server/worktree-worker.mjs', 'dist/server/portfolio-sync.mjs', 'dist/ui/center.html', 'dist/sidecar/index.html',
+    'dist/server/worktree-worker.mjs', 'dist/server/portfolio-sync.mjs', 'dist/server/cc-lease-cli.mjs', 'dist/ui/center.html', 'dist/sidecar/index.html',
     'dist/sidecar/styles.css', 'dist/sidecar/app.js', 'README.md',
   ]) write(pkg, file, file);
 
@@ -108,7 +108,7 @@ test('fresh install uses the new default directory and installs every bundle', t
   assert.deepEqual(JSON.parse(read(target, 'mcp_config.json')), config);
   for (const file of [
     'dist/server/index.mjs', 'dist/server/worker-bridge-mcp.mjs', 'dist/server/wait-watcher.mjs',
-    'dist/server/worktree-worker.mjs', 'dist/server/portfolio-sync.mjs', 'dist/ui/center.html', 'README.md',
+    'dist/server/worktree-worker.mjs', 'dist/server/portfolio-sync.mjs', 'dist/server/cc-lease-cli.mjs', 'dist/ui/center.html', 'README.md',
   ]) assert.equal(read(target, file), file);
   for (const file of ['index.html', 'styles.css', 'app.js']) {
     assert.equal(read(target, 'sidecars/board/' + file), 'dist/sidecar/' + file);

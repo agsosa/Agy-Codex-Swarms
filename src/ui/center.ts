@@ -73,10 +73,16 @@ import {
   renderSettingsTabHtml,
   type PolicyApiResponse,
 } from './settings-view.js';
+import type { ComputeSnapshot, ComputeTarget } from '../server/compute-store.js';
+import {
+  cloneComputeConfig,
+  createInitialResourcesState,
+  renderResourcesTabHtml,
+} from './resources-view.js';
 import type { BudgetGuardMode, ModelTier } from '../server/types.js';
 
 type FilterMode = 'active' | 'all' | 'attention' | 'archived';
-type CenterView = 'cards' | 'graph' | 'usage' | 'portfolio' | 'settings' | 'manual';
+type CenterView = 'cards' | 'graph' | 'usage' | 'portfolio' | 'resources' | 'settings' | 'manual';
 type GraphLayout = 'map' | 'grid';
 type DrawerTab = 'board' | 'members' | 'reports' | 'graph' | 'worker';
 type MembersStatusFilter = 'all' | 'working' | 'attention' | 'high_ctx';
@@ -206,6 +212,7 @@ const state = {
   usage: createInitialUsageState(),
   usageLastFetchedAt: 0,
   portfolio: createInitialPortfolioState(),
+  resources: createInitialResourcesState(),
   settings: createInitialSettingsState(),
   manualRendered: false,
   polling: false,
@@ -478,6 +485,7 @@ function renderQuotaPanel(snap: SwarmSnapshot): void {
   if (
     state.centerView === 'usage' ||
     state.centerView === 'portfolio' ||
+    state.centerView === 'resources' ||
     state.centerView === 'settings' ||
     state.centerView === 'manual'
   ) {
@@ -773,6 +781,118 @@ function updateSettingsField(path: string, value: string | number): void {
   }
   state.settings.dirty = true;
   renderSettingsView();
+}
+
+let resourcesRequest = 0;
+function renderResourcesView(): void {
+  const el = $('resources-view');
+  if (!el) return;
+  el.innerHTML = renderResourcesTabHtml(state.resources);
+}
+
+async function loadResourcesData(force = false): Promise<void> {
+  const request = ++resourcesRequest;
+  if (!state.connected) {
+    const ok = await ensureConnected();
+    if (!ok || request !== resourcesRequest) return;
+  }
+  state.resources.loading = !state.resources.data;
+  state.resources.refreshing = force && Boolean(state.resources.data);
+  state.resources.error = null;
+  if (state.centerView === 'resources') renderResourcesView();
+
+  const data = await callServer<ComputeSnapshot>('ui_compute', { action: 'get' }, { timeoutMs: 15_000, silent: !force });
+  if (request !== resourcesRequest) return;
+  state.resources.loading = false;
+  state.resources.refreshing = false;
+  if (data?.config) {
+    state.resources.data = data;
+    if (!state.resources.dirty || !state.resources.draft) {
+      state.resources.draft = cloneComputeConfig(data.config);
+      state.resources.dirty = false;
+    }
+    state.resources.lastFetchedAt = Date.now();
+    if (force) showToast('Telemetría de PC + Cloud actualizada');
+  } else {
+    state.resources.error = 'No se pudo cargar ui_compute desde el servidor MCP.';
+  }
+  if (state.centerView === 'resources') renderResourcesView();
+}
+
+async function mutateResources(
+  action: 'save' | 'reset' | 'release_lease',
+  leaseId?: string,
+): Promise<void> {
+  if (action === 'save' && !state.resources.draft) return;
+  state.resources.saving = true;
+  state.resources.error = null;
+  renderResourcesView();
+
+  const payload: Record<string, unknown> = { action };
+  if (action === 'save') payload.config = state.resources.draft;
+  if (action === 'release_lease' && leaseId) payload.lease_id = leaseId;
+
+  const data = await callServer<ComputeSnapshot>('ui_compute', payload, { timeoutMs: 15_000 });
+  state.resources.saving = false;
+  if (data?.config) {
+    state.resources.data = data;
+    if (action !== 'release_lease' || !state.resources.dirty) {
+      state.resources.draft = cloneComputeConfig(data.config);
+      state.resources.dirty = false;
+    }
+    state.resources.lastFetchedAt = Date.now();
+    showToast(
+      action === 'reset'
+        ? 'Asignación de cómputo restaurada a defaults'
+        : action === 'release_lease'
+          ? 'Lease global liberado'
+          : 'compute.json guardado y aplicado en vivo',
+    );
+  } else {
+    state.resources.error = 'No se pudo aplicar el cambio en compute.json.';
+  }
+  renderResourcesView();
+}
+
+function updateResourcesField(kind: 'num' | 'proj' | 'projBool', path: string, value: string | number | boolean): void {
+  const draft = state.resources.draft;
+  if (!draft) return;
+  const parts = path.split('.');
+  if (kind === 'num' && parts.length === 2) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return;
+    if (parts[0] === 'localPc') {
+      const k = parts[1] as keyof typeof draft.localPc;
+      draft.localPc[k] = Math.round(num);
+    } else if (parts[0] === 'cloudBudget') {
+      const k = parts[1] as keyof typeof draft.cloudBudget;
+      if (k !== 'creditsOnly') draft.cloudBudget[k] = Math.round(num);
+    }
+  } else if ((kind === 'proj' || kind === 'projBool') && parts.length === 2) {
+    const idx = Number(parts[0]);
+    const proj = draft.projects[idx];
+    if (!proj) return;
+    const key = parts[1];
+    if (kind === 'projBool') {
+      if (key === 'allowGpuL4') proj.allowGpuL4 = Boolean(value);
+      else if (key === 'allowVps') proj.allowVps = Boolean(value);
+      else if (key === 'cloudPaused') proj.cloudPaused = Boolean(value);
+    } else if (key === 'preferredTarget') {
+      proj.preferredTarget = value as ComputeTarget;
+    } else if (key === 'gcpCpuPin') {
+      proj.gcpCpuPin = String(value);
+    } else {
+      const num = Number(value);
+      if (!Number.isFinite(num)) return;
+      if (key === 'priority') proj.priority = Math.round(num);
+      else if (key === 'gcpCpuCores') proj.gcpCpuCores = Math.round(num);
+      else if (key === 'localMaxCpuPct') proj.localMaxCpuPct = Math.round(num);
+      else if (key === 'localMaxRamGb') proj.localMaxRamGb = Math.round(num);
+      else if (key === 'monthlyBudgetShareUsd') proj.monthlyBudgetShareUsd = Math.round(num);
+    }
+  }
+  state.resources.dirty = true;
+  renderResourcesView();
 }
 
 function captureUsageFocusSelector(root: HTMLElement): string | null {
@@ -3017,10 +3137,12 @@ function renderAll(): void {
 
   const isUsage = state.centerView === 'usage';
   const isPortfolio = state.centerView === 'portfolio';
+  const isResources = state.centerView === 'resources';
   const isSettings = state.centerView === 'settings';
   const isManual = state.centerView === 'manual';
   const enteringUsage = isUsage && $('usage-view').classList.contains('hidden');
   const enteringPortfolio = isPortfolio && $('portfolio-view').classList.contains('hidden');
+  const enteringResources = isResources && $('resources-view').classList.contains('hidden');
   const enteringSettings = isSettings && $('settings-view').classList.contains('hidden');
   $('fleet-search').classList.toggle('hidden', !isFleetOrGraph);
   $('fleet-filter-bar').classList.toggle('hidden', !isFleetOrGraph);
@@ -3029,6 +3151,7 @@ function renderAll(): void {
   $('global-graph-view').classList.toggle('hidden', state.centerView !== 'graph');
   $('usage-view').classList.toggle('hidden', !isUsage);
   $('portfolio-view').classList.toggle('hidden', !isPortfolio);
+  $('resources-view').classList.toggle('hidden', !isResources);
   $('settings-view').classList.toggle('hidden', !isSettings);
   $('manual-view').classList.toggle('hidden', !isManual);
 
@@ -3079,6 +3202,10 @@ function renderAll(): void {
     fleetGraph?.setVisible(false);
     for (const r of gridGraphs.values()) r.graph.setVisible(false);
     if (enteringPortfolio) renderPortfolioView();
+  } else if (state.centerView === 'resources') {
+    fleetGraph?.setVisible(false);
+    for (const r of gridGraphs.values()) r.graph.setVisible(false);
+    if (enteringResources) renderResourcesView();
   } else if (state.centerView === 'settings') {
     fleetGraph?.setVisible(false);
     for (const r of gridGraphs.values()) r.graph.setVisible(false);
@@ -4395,6 +4522,18 @@ function wireEvents(): void {
       updateSettingsField(t.dataset.setNum, Number(t.value));
       return;
     }
+    if (t instanceof HTMLInputElement && t.dataset.resNum) {
+      updateResourcesField('num', t.dataset.resNum, Number(t.value));
+      return;
+    }
+    if ((t instanceof HTMLInputElement || t instanceof HTMLSelectElement) && t.dataset.resProj) {
+      updateResourcesField('proj', t.dataset.resProj, t.value);
+      return;
+    }
+    if (t instanceof HTMLInputElement && t.dataset.resProjBool) {
+      updateResourcesField('projBool', t.dataset.resProjBool, t.checked);
+      return;
+    }
     if (t.id === 'dm-by-group') {
       state.drawerMembersByGroup = (t as HTMLInputElement).checked;
       renderDrawer();
@@ -4535,6 +4674,9 @@ function wireEvents(): void {
       if (state.centerView === 'portfolio' && (!state.portfolio.data || Date.now() - state.portfolio.lastFetchedAt >= 30_000)) {
         void loadPortfolioData(false);
       }
+      if (state.centerView === 'resources' && (!state.resources.data || Date.now() - state.resources.lastFetchedAt >= 15_000)) {
+        void loadResourcesData(false);
+      }
       if (state.centerView === 'settings' && (!state.settings.draft || (!state.settings.dirty && Date.now() - state.settings.lastFetchedAt >= 30_000))) {
         void loadSettingsData(false);
       }
@@ -4611,6 +4753,32 @@ function wireEvents(): void {
         state.settings.dirty = true;
         renderSettingsView();
       }
+      return;
+    }
+
+    if (target.closest('[data-res-refresh]')) {
+      void loadResourcesData(true);
+      return;
+    }
+    if (target.closest('[data-res-save]')) {
+      void mutateResources('save');
+      return;
+    }
+    if (target.closest('[data-res-reset]')) {
+      void mutateResources('reset');
+      return;
+    }
+    if (target.closest('[data-res-discard]')) {
+      if (state.resources.data?.config) {
+        state.resources.draft = cloneComputeConfig(state.resources.data.config);
+        state.resources.dirty = false;
+        renderResourcesView();
+      }
+      return;
+    }
+    const relLeaseBtn = target.closest<HTMLElement>('[data-res-release-lease]');
+    if (relLeaseBtn?.dataset.resReleaseLease) {
+      void mutateResources('release_lease', relLeaseBtn.dataset.resReleaseLease);
       return;
     }
 

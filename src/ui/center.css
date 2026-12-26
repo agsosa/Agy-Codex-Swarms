@@ -3560,3 +3560,117 @@ h2 {
   background: var(--bg-2);
   border: 1px solid var(--border);
 }
+
+/* ============================================================================
+ * Resources Tab (Global PC + Cloud CPU/GPU + VPS + Cross-Tool Leases)
+ * ============================================================================ */
+.resources-view {
+  padding: 4px 0 28px;
+}
+
+.res-node-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 10px;
+}
+
+.res-node-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.res-meter-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--fg-2);
+  margin-top: 4px;
+}
+
+.res-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.res-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+}
+
+.res-bar-fill.is-norm { background: var(--ok); }
+.res-bar-fill.is-cons { background: var(--warn); }
+.res-bar-fill.is-crit { background: var(--err); }
+
+.res-pool-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+.res-pool-chip {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.res-pool-chip.is-full {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+}
+
+.res-pool-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.res-lease-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.res-lease-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+}
+
+.res-table td {
+  vertical-align: middle;
+}
+
+.res-row-paused {
+  opacity: 0.65;
+}
+
+.res-mini-num {
+  width: 62px;
+  padding: 3px 6px;
+  font-size: 11.5px;
+}
+
+.res-pin-input {
+  width: 64px;
+  padding: 3px 6px;
+  font-size: 11.5px;
+}
+
+.res-mini-sel {
+  min-width: 112px;
+  font-size: 11.5px;
+}

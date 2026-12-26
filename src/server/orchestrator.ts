@@ -31,6 +31,7 @@ import {
 } from './codex-client.js';
 import { QuotaTracker, type DialogueActivityCheck } from './quota-tracker.js';
 import { PolicyStore } from './policy-store.js';
+import { ComputeStore } from './compute-store.js';
 import {
   evaluateQuotaPosture,
   pickCrossFamilyReviewer,
@@ -590,6 +591,7 @@ export class SwarmOrchestrator extends EventEmitter {
   readonly codex: CodexAppServerClient;
   readonly quota: QuotaTracker;
   readonly policy: PolicyStore;
+  readonly compute: ComputeStore;
   readonly usageAnalytics: UsageAnalyticsStore;
   readonly locks = new ResourceLockManager(() => this.store.bumpRevision());
   private readonly deferredRemovals = new Set<NodeJS.Timeout>();
@@ -636,6 +638,7 @@ export class SwarmOrchestrator extends EventEmitter {
     this.claude.on('notification', (n: JsonRpcNotification) => this.handleNotification(n));
     this.quota = new QuotaTracker(opts.dataDir);
     this.policy = new PolicyStore(opts.dataDir);
+    this.compute = new ComputeStore(opts.dataDir);
     this.usageAnalytics = new UsageAnalyticsStore(opts.dataDir);
     this.usageAnalytics.seedFromExistingDataDir();
     this.quota.attachAnalytics(

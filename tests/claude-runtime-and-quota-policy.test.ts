@@ -20,6 +20,7 @@ import {
 } from '../src/server/quota-policy.js';
 import { loadOrSyncPortfolio } from '../src/server/portfolio-sync.js';
 import { PolicyStore } from '../src/server/policy-store.js';
+import { ComputeStore } from '../src/server/compute-store.js';
 import { SwarmOrchestrator } from '../src/server/orchestrator.js';
 import { QuotaTracker } from '../src/server/quota-tracker.js';
 import {
@@ -996,6 +997,85 @@ test('PolicyStore persists custom thresholds, guard default, and tier models liv
     assert.equal(reset.defaultBudgetGuard, 'off');
     assert.equal(reset.bands.conservationThresholdPct, 40);
     assert.equal(reset.normalModels.claude.builder.model, 'claude-opus-5-6');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ComputeStore manages compute.json, reads live GCP state/spend, enforces global leases & L4/budget guardrails, and routes workloads', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-compute-store-'));
+  const gcpDir = join(dir, 'gcp');
+  const placaDir = join(gcpDir, 'placa');
+  const useDir = join(gcpDir, 'use');
+  const wantDir = join(gcpDir, 'want');
+  mkdirSync(placaDir, { recursive: true });
+  mkdirSync(useDir, { recursive: true });
+  mkdirSync(wantDir, { recursive: true });
+  try {
+    const now = new Date();
+    const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    writeFileSync(join(gcpDir, 'state'), '26/12 15:23 up, used by brielu, USD 50.00 this month\n');
+    writeFileSync(join(gcpDir, 'size'), '16\n');
+    writeFileSync(join(gcpDir, 'zone'), 'us-central1-a\n');
+    writeFileSync(join(gcpDir, 'rate'), '0.35\n');
+    writeFileSync(join(wantDir, 'brielu'), '');
+    writeFileSync(join(placaDir, 'state'), '26/12 15:22 none: nobody asks, USD 50.00 this month\n');
+    writeFileSync(join(placaDir, 'rate'), '0.56\n');
+    // 600 min * $0.50/h = $5.00 + 6000 min * $0.45/h = $45.00 => $50.00
+    writeFileSync(join(useDir, ym), '600 25T10:00 brielu 0.50\n6000 26T10:00 aethelion 0.45\n');
+
+    const store = new ComputeStore(join(dir, 'data'), {
+      gcpDir,
+      remoteRunCacheDir: join(dir, 'rr'),
+      brieluCacheDir: join(dir, 'brielu'),
+      a3dQueueDir: join(dir, 'a3d'),
+    });
+
+    const snap = store.getSnapshot();
+    assert.equal(snap.cloud.gcpCpu.status, 'up');
+    assert.equal(snap.cloud.gcpCpu.vcpu, 16);
+    assert.equal(snap.cloud.monthlySpendUsd, 50);
+    assert.deepEqual(snap.cloud.gcpCpu.activeRequesters, ['brielu']);
+
+    // 1) Global lease capacity enforcement on local-browser (cap = 1)
+    const l1 = store.acquireLease({ pool: 'local-browser', project: 'bay9', holder: 'qa-1', tool: 'antigravity', ttlSeconds: 300 });
+    assert.equal(l1.acquired, true);
+    const l2 = store.acquireLease({ pool: 'local-browser', project: 'brielu', holder: 'qa-2', tool: 't3', ttlSeconds: 300 });
+    assert.equal(l2.acquired, false);
+    assert.ok(l2.reason?.includes('ocupado'));
+
+    // 2) GPU L4 denied for bay9 (allowGpuL4=false), allowed for mmorpg-assets-3d (allowGpuL4=true)
+    const lGpuBay9 = store.acquireLease({ pool: 'gcp-gpu', project: 'bay9', holder: 'try-l4', tool: 'cli' });
+    assert.equal(lGpuBay9.acquired, false);
+    assert.ok(lGpuBay9.reason?.includes('no tiene habilitado'));
+
+    const lGpuAeth = store.acquireLease({ pool: 'gcp-gpu', project: 'mmorpg-assets-3d', holder: 'aeth-l4', tool: 'codex' });
+    assert.equal(lGpuAeth.acquired, true);
+
+    // 3) Route recommendations match policy (heavy-gpu -> gcp-gpu for Aethelion, heavy-cpu -> gcp-cpu for bay9)
+    const recGpu = store.recommendRoute('mmorpg-assets-3d', 'heavy-gpu');
+    assert.equal(recGpu.target, 'gcp-gpu');
+    assert.equal(recGpu.allowed, false); // because aeth-l4 holds the exclusive slot!
+
+    const recCpu = store.recommendRoute('bay9', 'heavy-cpu');
+    assert.equal(recCpu.target, 'gcp-cpu');
+    assert.equal(recCpu.allowed, true);
+
+    // 4) Release lease & verify persistence of updated compute.json (cloudPaused blocks cloud leases)
+    assert.equal(store.releaseLease(l1.lease!.id).released, true);
+    assert.equal(store.releaseLease(lGpuAeth.lease!.id).released, true);
+
+    const updated = store.updateConfig({
+      projects: snap.config.projects.map((p) => (p.id === 'bay9' ? { ...p, cloudPaused: true } : p)),
+    });
+    assert.equal(updated.projects.find((p) => p.id === 'bay9')?.cloudPaused, true);
+    const lPaused = store.acquireLease({ pool: 'gcp-cpu', project: 'bay9', holder: 'build-1', tool: 'antigravity' });
+    assert.equal(lPaused.acquired, false);
+    assert.ok(lPaused.reason?.includes('cloud pausado'));
+
+    // Reload from disk to prove persistence
+    const reloaded = new ComputeStore(join(dir, 'data'), { gcpDir });
+    assert.equal(reloaded.getConfig().projects.find((p) => p.id === 'bay9')?.cloudPaused, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

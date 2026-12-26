@@ -240,6 +240,10 @@ export function renderManualTabHtml(): string {
               <span class="text-xs">Mapa Maestro de tus 5 frentes + política compartida de vCPU/L4/créditos con botón <strong>↻ Re-escanear en vivo</strong> (read-only).</span>
             </div>
             <div class="man-feature-row">
+              <button type="button" class="man-tab-jump" data-center-view="resources">Resources</button>
+              <span class="text-xs">Telemetría en vivo de tu PC + Google Cloud CPU/L4 + VPS, presupuestos, leases globales (<code>cc-lease</code>) y asignación editable por proyecto (<code>compute.json</code>).</span>
+            </div>
+            <div class="man-feature-row">
               <button type="button" class="man-tab-jump" data-center-view="settings">Settings</button>
               <span class="text-xs">Editor en vivo de bandas de cuota, <code>budget_guard</code> por defecto, prioridad de runtimes y matriz de modelos por tier (guardado en <code>policy.json</code> sin recompilar).</span>
             </div>
