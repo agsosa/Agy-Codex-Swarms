@@ -20,6 +20,11 @@ import {
   renderResourcesTabHtml,
   type ResourcesViewState,
 } from '../src/ui/resources-view.js';
+import {
+  createInitialUsageState,
+  renderUsageTabHtml,
+  type UsageViewState,
+} from '../src/ui/usage-charts.js';
 import { DEFAULT_QUOTA_POLICY } from '../src/server/quota-policy.js';
 import {
   DEFAULT_COMPUTE_CONFIG,
@@ -31,6 +36,13 @@ import type {
   PortfolioSyncResult,
   SharedComputePolicy,
 } from '../src/server/portfolio-sync.js';
+import type {
+  QuotaBucketTelemetry,
+  QuotaWindowTelemetry,
+  RuntimeTokenCounts,
+  TokensPerPercentSummary,
+  UsageAnalyticsResponse,
+} from '../src/server/types.js';
 
 const XSS_SCRIPT = '<script>alert(1)</script>';
 const XSS_ATTR = '" onmouseover="alert(2)';
@@ -509,7 +521,6 @@ test('renderPortfolioTabHtml escapes XSS payloads in manifest, billing snapshot,
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.match(html, /&quot; onmouseover=&quot;alert\(2\)/);
 });
-
 // ============================================================================
 // 2. Settings View Tests
 // ============================================================================
@@ -598,7 +609,6 @@ test('renderSettingsTabHtml escapes XSS payloads in filePath, error, and model o
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.match(html, /&quot; onmouseover=&quot;alert\(2\)/);
 });
-
 // ============================================================================
 // 3. Manual View Tests
 // ============================================================================
@@ -736,6 +746,425 @@ test('renderResourcesTabHtml escapes XSS payloads in telemetry, leases, waiters,
     data: snap,
     draft,
     error: `Err ${XSS_SCRIPT} ${XSS_ATTR}`,
+  });
+
+  assertNoRawXss(html);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(html, /&quot; onmouseover=&quot;alert\(2\)/);
+});
+
+// ============================================================================
+// 5. Resources Burn & Runway Strip + Compute Doctor Tests
+// ============================================================================
+
+test('renderResourcesTabHtml renders Burn & Runway strip, cc-lease doctor CLI, and HEALTHY doctor state', () => {
+  const snap = makeComputeSnapshot();
+  // Make the snapshot 100% healthy: runway > expiry, EOM < hard stop, no waiters, disk >= goal, swap low
+  snap.waiters = [];
+  snap.analytics = {
+    last24hUsd: 4.2,
+    last7dUsd: 21.0,
+    avgDailyUsd7d: 3.0,
+    activeHourlyBurnUsd: 0.64,
+    projectedMonthEndUsd: 62.5,
+    daysUntilPromoExpiry: 75,
+    safeDailyBudgetUsd: 3.18,
+    estimatedRunwayDays: 79.4,
+  };
+
+  const html = renderResourcesTabHtml({
+    ...createInitialResourcesState(),
+    data: snap,
+    draft: cloneComputeConfig(snap.config),
+  });
+
+  // Burn & Runway strip inside Presupuesto Cloud card
+  assert.match(html, /Burn &amp; Runway/);
+  assert.match(html, /live \$0\.64\/h/);
+  assert.match(html, /24h \$4\.20/);
+  assert.match(html, /7d \$21\.00 \(\$3\.00\/d\)/);
+  assert.match(html, /proj EOM \$62\.50/);
+  assert.match(html, /runway ~79\.4d vs exp 75d/);
+  assert.match(html, /safe \$3\.18\/d/);
+
+  // CLI quick reference includes cc-lease doctor
+  assert.match(html, /cc-lease doctor/);
+
+  // Compute Doctor HEALTHY badge with 0 findings
+  assert.match(html, /data-res-doctor="1"/);
+  assert.match(html, /pf-badge-ok">HEALTHY<\/span>/);
+  assert.match(html, /0 hallazgos/);
+  assert.match(html, /Todo saludable/);
+});
+
+test('renderResourcesTabHtml Compute Doctor surfaces DEGRADED and CRITICAL findings across all rules', () => {
+  // DEGRADED case: idle GPU + idle CPU + disk below goal + queued waiter with idle sibling capacity
+  const degradedSnap = makeComputeSnapshot();
+  degradedSnap.analytics = {
+    last24hUsd: 2.0,
+    last7dUsd: 14.0,
+    avgDailyUsd7d: 2.0,
+    activeHourlyBurnUsd: 1.49,
+    projectedMonthEndUsd: 55.0,
+    daysUntilPromoExpiry: 75,
+    safeDailyBudgetUsd: 3.18,
+    estimatedRunwayDays: 119.0,
+  };
+  degradedSnap.cloud.gcpGpu.status = 'up';
+  degradedSnap.cloud.gcpGpu.activeRequesters = [];
+  degradedSnap.cloud.gcpCpu.status = 'up';
+  degradedSnap.cloud.gcpCpu.activeRequesters = [];
+  degradedSnap.leases = [];
+  degradedSnap.poolStatus['gcp-cpu'] = { used: 0, capacity: 4, queued: 1, holders: [] };
+  degradedSnap.poolStatus['gcp-gpu'] = { used: 0, capacity: 1, queued: 0, holders: [] };
+  degradedSnap.localPc.diskFreeGb = 250; // below 400 GB goal, >= 100 GB -> warn
+
+  const degradedHtml = renderResourcesTabHtml({
+    ...createInitialResourcesState(),
+    data: degradedSnap,
+    draft: cloneComputeConfig(degradedSnap.config),
+  });
+
+  assert.match(degradedHtml, /pf-badge-warn">DEGRADED<\/span>/);
+  assert.match(degradedHtml, /IDLE_GPU_VM_BURNING/);
+  assert.match(degradedHtml, /IDLE_CPU_VM_BURNING/);
+  assert.match(degradedHtml, /LOCAL_DISK_LOW/);
+  assert.match(degradedHtml, /POOL_WAITERS_QUEUED/);
+  assert.match(degradedHtml, /gcp-cpu\(10-15\)/);
+
+  // CRITICAL case: budget hard stop hit + swap saturated >=95% + promo runway risk + critical disk <100GB
+  const critSnap = makeComputeSnapshot();
+  critSnap.budgetGuard.blocked = true;
+  critSnap.budgetGuard.blockReason = 'Hard stop reached at $190.00';
+  critSnap.localPc.swapUsedPct = 96;
+  critSnap.localPc.diskFreeGb = 75;
+  critSnap.analytics = {
+    last24hUsd: 25.0,
+    last7dUsd: 175.0,
+    avgDailyUsd7d: 25.0,
+    activeHourlyBurnUsd: 1.49,
+    projectedMonthEndUsd: 240.0,
+    daysUntilPromoExpiry: 75,
+    safeDailyBudgetUsd: 3.18,
+    estimatedRunwayDays: 4.2,
+  };
+
+  const critHtml = renderResourcesTabHtml({
+    ...createInitialResourcesState(),
+    data: critSnap,
+    draft: cloneComputeConfig(critSnap.config),
+  });
+
+  assert.match(critHtml, /pf-badge-err">CRITICAL<\/span>/);
+  assert.match(critHtml, /BUDGET_HARD_STOP_HIT/);
+  assert.match(critHtml, /PROMO_RUNWAY_RISK/);
+  assert.match(critHtml, /LOCAL_SWAP_SATURATED/);
+  assert.match(critHtml, /LOCAL_DISK_LOW/);
+  assert.match(critHtml, /Hard stop reached at \$190\.00/);
+});
+
+test('renderResourcesTabHtml escapes XSS payloads inside Compute Doctor findings', () => {
+  const snap = makeComputeSnapshot();
+  snap.budgetGuard.blocked = true;
+  snap.budgetGuard.blockReason = `Blocked ${XSS_SCRIPT} ${XSS_ATTR}`;
+  snap.budgetGuard.expiresAt = `2027-03-11 ${XSS_SCRIPT}`;
+  snap.cloud.gcpGpu.status = 'up';
+  snap.cloud.gcpGpu.name = `gpu-${XSS_SCRIPT}`;
+  snap.cloud.gcpGpu.zone = `zone-${XSS_ATTR}`;
+  snap.cloud.gcpGpu.activeRequesters = [];
+  snap.cloud.gcpCpu.status = 'up';
+  snap.cloud.gcpCpu.name = `cpu-${XSS_ATTR}`;
+  snap.cloud.gcpCpu.zone = `zone-${XSS_SCRIPT}`;
+  snap.cloud.gcpCpu.activeRequesters = [];
+  snap.leases = [];
+  snap.poolStatus['gcp-cpu'] = { used: 0, capacity: 4, queued: 1, holders: [] };
+  snap.poolStatus['gcp-gpu'] = { used: 0, capacity: 1, queued: 0, holders: [] };
+
+  const html = renderResourcesTabHtml({
+    ...createInitialResourcesState(),
+    data: snap,
+    draft: cloneComputeConfig(snap.config),
+  });
+
+  assertNoRawXss(html);
+  assert.match(html, /BUDGET_HARD_STOP_HIT/);
+  assert.match(html, /IDLE_GPU_VM_BURNING/);
+  assert.match(html, /IDLE_CPU_VM_BURNING/);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(html, /&quot; onmouseover=&quot;alert\(2\)/);
+});
+
+// ============================================================================
+// 6. Usage Charts Headroom/Waste Pill Tests
+// ============================================================================
+
+function makeEmptyTokens(): RuntimeTokenCounts {
+  return { input: 0, cachedInput: 0, uncachedInput: 0, output: 0, reasoning: 0, total: 0, turns: 0 };
+}
+
+function makeEmptyEffSummary(): TokensPerPercentSummary {
+  return {
+    weekly: {
+      window: '7d',
+      totalPerPct: null,
+      inputPerPct: null,
+      uncachedInputPerPct: null,
+      cachedInputPerPct: null,
+      outputPerPct: null,
+      reasoningPerPct: null,
+      matchedPct: 0,
+      matchedTokens: 0,
+      pureSwarm: false,
+    },
+    fiveHour: {
+      window: '5h',
+      totalPerPct: null,
+      inputPerPct: null,
+      uncachedInputPerPct: null,
+      cachedInputPerPct: null,
+      outputPerPct: null,
+      reasoningPerPct: null,
+      matchedPct: 0,
+      matchedTokens: 0,
+      pureSwarm: false,
+    },
+  };
+}
+
+function makeQuotaWindow(
+  overrides: Partial<QuotaWindowTelemetry> & Pick<QuotaWindowTelemetry, 'id' | 'label' | 'windowDurationMins' | 'usedPercent' | 'remainingPercent'>,
+): QuotaWindowTelemetry {
+  return {
+    resetsAt: null,
+    resetsAtUnix: null,
+    secondsUntilReset: null,
+    drainRatePerHour: null,
+    recentRatePerHour: null,
+    windowAvgRatePerHour: null,
+    rateSource: 'idle',
+    hoursToLimit: null,
+    willExceedBeforeReset: false,
+    sampleCount: 4,
+    ...overrides,
+  };
+}
+
+function makeUsageData(buckets: {
+  codex?: QuotaBucketTelemetry | null;
+  gemini?: QuotaBucketTelemetry | null;
+  claude?: QuotaBucketTelemetry | null;
+}): UsageAnalyticsResponse {
+  const nowIso = '2026-12-26T20:00:00.000Z';
+  const nowMs = Date.parse(nowIso);
+  const emptyDrain = {
+    weeklyTotalPct: 0,
+    weeklyLocalPct: 0,
+    weeklyRemotePct: 0,
+    fiveHourTotalPct: 0,
+    fiveHourLocalPct: 0,
+    fiveHourRemotePct: 0,
+    endWeeklyUsedPct: null,
+    endFiveHourUsedPct: null,
+  };
+  return {
+    granularity: 'day',
+    generatedAt: nowIso,
+    earliestMs: nowMs - 7 * 86_400_000,
+    latestMs: nowMs,
+    rangeStartMs: nowMs - 7 * 86_400_000,
+    rangeEndMs: nowMs,
+    hasOlder: false,
+    hasNewer: false,
+    buckets: [],
+    totals: {
+      codex: { tokens: makeEmptyTokens(), quota: emptyDrain, localActiveMinutes: 0 },
+      gemini: { tokens: makeEmptyTokens(), quota: emptyDrain, localActiveMinutes: 0 },
+      claude: { tokens: makeEmptyTokens(), quota: emptyDrain, localActiveMinutes: 0 },
+    },
+    efficiency: {
+      codex: makeEmptyEffSummary(),
+      gemini: makeEmptyEffSummary(),
+      claude: makeEmptyEffSummary(),
+      allTimeCodex: makeEmptyEffSummary(),
+      allTimeGemini: makeEmptyEffSummary(),
+      allTimeClaude: makeEmptyEffSummary(),
+    },
+    weeklyCycles: { codex: [], gemini: [], claude: [] },
+    selectedWeeklyCycle: {
+      codex: { summary: null, points: [] },
+      gemini: { summary: null, points: [] },
+      claude: { summary: null, points: [] },
+    },
+    codexAccount: null,
+    machineActivity: {
+      codex: { active: false, swarmWorkers: 0, externalSessions: 0, lastActiveAt: null, sessionStartedAt: null },
+      gemini: { active: true, swarmWorkers: 1, externalSessions: 0, lastActiveAt: nowIso, sessionStartedAt: nowIso },
+      claude: { active: false, swarmWorkers: 0, externalSessions: 0, lastActiveAt: null, sessionStartedAt: null },
+      checkedAt: nowIso,
+    },
+    quota: {
+      available: true,
+      planType: 'pro',
+      ordinaryUsageAllowed: true,
+      resetCreditsAvailable: null,
+      primary: buckets.codex ?? null,
+      buckets: buckets.codex ? [buckets.codex] : [],
+      gemini: buckets.gemini ?? null,
+      geminiAvailable: Boolean(buckets.gemini),
+      claude: buckets.claude ?? null,
+      claudeAvailable: Boolean(buckets.claude),
+      updatedAt: nowIso,
+    },
+  };
+}
+
+test('renderUsageTabHtml renders loading, error, and per-runtime headroom/waste pills across all actions', () => {
+  const loadingHtml = renderUsageTabHtml(createInitialUsageState());
+  assert.match(loadingHtml, /Loading usage and quota/);
+
+  const errHtml = renderUsageTabHtml({ ...createInitialUsageState(), error: 'Quota RPC failed' });
+  assert.match(errHtml, /Quota RPC failed/);
+  assert.match(errHtml, /data-usage-refresh="1"/);
+
+  // Wave of 3 distinct actions: Gemini SURGE_NOW, Claude PACE_NORMAL, Codex SWITCH_RUNTIME
+  const data1 = makeUsageData({
+    gemini: {
+      limitId: 'gemini',
+      limitName: 'Gemini',
+      planType: 'agy',
+      runtime: 'gemini',
+      windows: [
+        makeQuotaWindow({
+          id: 'g7d',
+          label: '7d',
+          windowDurationMins: 10080,
+          usedPercent: 72,
+          remainingPercent: 28,
+          secondsUntilReset: 5400, // 90m <= 120m long-window surge horizon -> PRE_RESET_SURGE
+          drainRatePerHour: 2,
+          rateSource: 'recent',
+        }),
+      ],
+      credits: null,
+      rateLimitReachedType: null,
+      spendControlReached: null,
+    },
+    claude: {
+      limitId: 'claude',
+      limitName: 'Claude',
+      planType: 'Max 20x',
+      runtime: 'claude',
+      windows: [
+        makeQuotaWindow({
+          id: 'cl7d',
+          label: '7d',
+          windowDurationMins: 10080,
+          usedPercent: 45,
+          remainingPercent: 55,
+          secondsUntilReset: 100 * 3600, // 100h left; 0.35%/h -> 35% burned -> 20% unused (<=30%) -> PACE_NORMAL
+          drainRatePerHour: 0.35,
+          rateSource: 'recent',
+        }),
+      ],
+      credits: null,
+      rateLimitReachedType: null,
+      spendControlReached: null,
+    },
+    codex: {
+      limitId: 'codex',
+      limitName: 'Codex',
+      planType: 'pro',
+      runtime: 'codex',
+      windows: [
+        makeQuotaWindow({
+          id: 'cx7d',
+          label: '7d',
+          windowDurationMins: 10080,
+          usedPercent: 86,
+          remainingPercent: 14,
+          secondsUntilReset: 120 * 3600, // CRITICAL_SURVIVAL_MODE -> SWITCH_RUNTIME
+          drainRatePerHour: 2, // 7h to exhaustion
+          rateSource: 'recent',
+        }),
+      ],
+      credits: null,
+      rateLimitReachedType: null,
+      spendControlReached: null,
+    },
+  });
+
+  const html1 = renderUsageTabHtml({ ...createInitialUsageState(), data: data1 } as UsageViewState);
+  assert.match(html1, /data-uc-headroom-action="SURGE_NOW"/);
+  assert.match(html1, /~25% vence sin usar/);
+  assert.match(html1, /data-uc-headroom-action="PACE_NORMAL"/);
+  assert.match(html1, /~20% vence sin usar/);
+  assert.match(html1, /data-uc-headroom-action="SWITCH_RUNTIME"/);
+  assert.match(html1, /~7h hasta tope/);
+
+  // Verify CONSERVE action + UNKNOWN omission when bucket is null
+  const data2 = makeUsageData({
+    codex: {
+      limitId: 'codex',
+      limitName: 'Codex',
+      planType: 'pro',
+      runtime: 'codex',
+      windows: [
+        makeQuotaWindow({
+          id: 'cx7d',
+          label: '7d',
+          windowDurationMins: 10080,
+          usedPercent: 68,
+          remainingPercent: 32,
+          secondsUntilReset: 72 * 3600, // CONSERVATION_MODE, burns 0.8%/h -> 40h to exhaustion (40h >= 72*0.5=36h) -> CONSERVE
+          drainRatePerHour: 0.8,
+          rateSource: 'recent',
+        }),
+      ],
+      credits: null,
+      rateLimitReachedType: null,
+      spendControlReached: null,
+    },
+    gemini: null,
+    claude: null,
+  });
+
+  const html2 = renderUsageTabHtml({ ...createInitialUsageState(), data: data2 });
+  assert.match(html2, /data-uc-headroom-action="CONSERVE"/);
+  assert.match(html2, /~40h hasta tope/);
+  // Only 1 headroom pill rendered since gemini & claude are UNKNOWN
+  const pillCount = (html2.match(/data-uc-headroom-action="/g) ?? []).length;
+  assert.equal(pillCount, 1);
+});
+
+test('renderUsageTabHtml escapes XSS payloads in error banners, plan labels, and forecast tooltips', () => {
+  const data = makeUsageData({
+    codex: {
+      limitId: 'codex',
+      limitName: `Codex ${XSS_SCRIPT}`,
+      planType: `Plan ${XSS_SCRIPT} ${XSS_ATTR}`,
+      runtime: 'codex',
+      windows: [
+        makeQuotaWindow({
+          id: 'cx7d',
+          label: `7d ${XSS_SCRIPT} ${XSS_ATTR}`,
+          windowDurationMins: 10080,
+          usedPercent: 50,
+          remainingPercent: 50,
+          secondsUntilReset: 72 * 3600,
+          drainRatePerHour: 0.2,
+          rateSource: 'recent',
+        }),
+      ],
+      credits: null,
+      rateLimitReachedType: null,
+      spendControlReached: null,
+    },
+  });
+
+  const html = renderUsageTabHtml({
+    ...createInitialUsageState(),
+    data,
+    error: `Usage err ${XSS_SCRIPT} ${XSS_ATTR}`,
   });
 
   assertNoRawXss(html);

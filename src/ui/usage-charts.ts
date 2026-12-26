@@ -1,3 +1,7 @@
+import {
+  forecastRuntimeHeadroom,
+  type RuntimeHeadroomForecast,
+} from '../server/quota-policy.js';
 import type {
   QuotaBucketTelemetry,
   QuotaWindowTelemetry,
@@ -113,11 +117,51 @@ const NAME_BY_RT: Record<Runtime, string> = { codex: 'Codex', gemini: 'Gemini', 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 function esc(str: string): string {
-  return str
+  return String(str)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function fmtHeadroomHours(hours: number): string {
+  if (!Number.isFinite(hours) || hours <= 0) return '0';
+  if (hours >= 10) return String(Math.round(hours));
+  const rounded = Math.round(hours * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function renderHeadroomPill(forecast: RuntimeHeadroomForecast): string {
+  if (forecast.recommendedAction === 'UNKNOWN') return '';
+  const action = forecast.recommendedAction;
+  const toneCls =
+    action === 'SURGE_NOW'
+      ? 'uc-headroom-surge'
+      : action === 'CONSERVE'
+        ? 'uc-headroom-warn'
+        : action === 'SWITCH_RUNTIME'
+          ? 'uc-headroom-crit'
+          : 'uc-headroom-normal';
+
+  let detail = '';
+  if (action === 'CONSERVE' || action === 'SWITCH_RUNTIME') {
+    if (forecast.hoursToExhaustion !== null) {
+      detail = `~${fmtHeadroomHours(forecast.hoursToExhaustion)}h hasta tope`;
+    } else if (forecast.remainingPercent !== null) {
+      detail = `${Math.round(forecast.remainingPercent)}% libre`;
+    }
+  } else if (forecast.willExpireUnusedPct !== null && forecast.willExpireUnusedPct > 0) {
+    detail = `~${Math.round(forecast.willExpireUnusedPct)}% vence sin usar`;
+  } else if (forecast.band === 'PRE_RESET_SURGE' && forecast.remainingPercent !== null) {
+    detail = `~${Math.round(forecast.remainingPercent)}% vence sin usar`;
+  } else if (forecast.hoursToExhaustion !== null) {
+    detail = `~${fmtHeadroomHours(forecast.hoursToExhaustion)}h hasta tope`;
+  } else if (forecast.remainingPercent !== null) {
+    detail = `${Math.round(forecast.remainingPercent)}% libre`;
+  }
+
+  return `<span class="uc-headroom-pill ${toneCls}" tabindex="0" data-uc-headroom-action="${esc(action)}" data-uc-hint="${esc(forecast.summary)}"><strong class="mono">${esc(action)}</strong>${detail ? `<span class="uc-headroom-sep">·</span><span>${esc(detail)}</span>` : ''}</span>`;
 }
 
 function clamp(n: number, lo: number, hi: number): number {
@@ -513,6 +557,8 @@ function renderSanctuaryCard(d: UsageAnalyticsResponse, s: UsageViewState, rt: R
   const effTooltip = buildEfficiencyTooltip(rt, curEff, allTimeEff);
 
   const planNote = fmtPlanLabel(rt === 'codex' ? (bucket?.planType ?? d.quota?.planType) : bucket?.planType, rt);
+  const headroomForecast = forecastRuntimeHeadroom(bucket, undefined, nowMs, rt);
+  const headroomPillHtml = renderHeadroomPill(headroomForecast);
 
   return `<article class="uc-panel uc-sanctuary uc-${rt}">
     <div class="uc-row uc-brand-row">
@@ -527,6 +573,7 @@ function renderSanctuaryCard(d: UsageAnalyticsResponse, s: UsageViewState, rt: R
       <div class="uc-forecast">
         <span class="uc-lead" tabindex="0" data-uc-hint="${esc(resetAtHint)}">${esc(resetText)}</span>
         <span class="uc-sub-note" tabindex="0" data-uc-hint="${esc(subHint)}">${esc(subLine)}</span>
+        ${headroomPillHtml}
       </div>
     </div>
 
