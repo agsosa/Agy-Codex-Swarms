@@ -300,6 +300,16 @@ function makeComputeSnapshot(): ComputeSnapshot {
       blocked: false,
       blockReason: null,
     },
+    analytics: {
+      last24hUsd: 4.2,
+      last7dUsd: 28.0,
+      avgDailyUsd7d: 4.0,
+      activeHourlyBurnUsd: 0.64,
+      projectedMonthEndUsd: 62.5,
+      daysUntilPromoExpiry: 75,
+      safeDailyBudgetUsd: 3.18,
+      estimatedRunwayDays: 59.6,
+    },
     leases: [
       {
         id: 'lease-1',
