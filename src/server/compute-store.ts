@@ -17,6 +17,9 @@ import {
 import { cpus, freemem, homedir, loadavg, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
 import { atomicTempPath } from './data-paths.js';
+import { computeBurnAnalytics, type ComputeBurnAnalytics } from './compute-analytics.js';
+
+export type { ComputeBurnAnalytics };
 
 export type ComputeTarget = 'gcp-cpu' | 'gcp-gpu' | 'vps' | 'local' | 'auto';
 export type ComputeProfile = 'light' | 'heavy-cpu' | 'heavy-gpu' | 'auto';
@@ -224,6 +227,7 @@ export interface ComputeSnapshot {
   localPc: LiveLocalPcTelemetry;
   cloud: LiveCloudTelemetry;
   budgetGuard: CloudBudgetGuardStatus;
+  analytics: ComputeBurnAnalytics;
   leases: GlobalComputeLease[];
   waiters: GlobalComputeWaiter[];
   poolStatus: Record<LeasePoolName, PoolStatusSummary>;
@@ -1382,13 +1386,21 @@ export class ComputeStore {
     };
   }
 
-  getSnapshot(): ComputeSnapshot {
+  getSnapshot(nowMs = Date.now()): ComputeSnapshot {
     const config = this.getConfig();
     const localPc = readLiveLocalPcTelemetry(config.localPc);
-    const cloud = readLiveCloudTelemetry(this.telemetryOpts);
-    const budgetGuard = evaluateCloudBudgetGuard(cloud, config.cloudBudget);
-    const leases = this.listLeases();
-    const waiters = this.listWaiters();
+    const cloud = readLiveCloudTelemetry({ ...this.telemetryOpts, nowMs });
+    const budgetGuard = evaluateCloudBudgetGuard(cloud, config.cloudBudget, nowMs);
+    const gcpDir = this.telemetryOpts?.gcpDir ?? join(homedir(), '.cache', 'kernel-plan', 'gcp');
+    const analytics = computeBurnAnalytics({
+      gcpDir,
+      cloud,
+      budgetGuard,
+      budgetPolicy: config.cloudBudget,
+      nowMs,
+    });
+    const leases = this.listLeases(nowMs);
+    const waiters = this.listWaiters(nowMs);
     const poolStatus = {} as ComputeSnapshot['poolStatus'];
     for (const pool of ALL_LEASE_POOLS) {
       const active = leases.filter((l) => l.pool === pool);
@@ -1420,10 +1432,11 @@ export class ComputeStore {
       defaults: cloneDefaultConfig(),
       filePath: this.filePath,
       leasesPath: this.leasesPath,
-      capturedAt: new Date().toISOString(),
+      capturedAt: new Date(nowMs).toISOString(),
       localPc,
       cloud,
       budgetGuard,
+      analytics,
       leases,
       waiters,
       poolStatus,
