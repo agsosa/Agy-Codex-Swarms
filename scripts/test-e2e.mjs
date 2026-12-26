@@ -30,7 +30,11 @@ async function main() {
     assert.ok(names.includes('codex_swarm_open'));
     assert.ok(names.includes('codex_swarm_init'));
     assert.ok(names.includes('codex_swarm_artifacts'));
+    assert.ok(names.includes('codex_swarm_resources'));
     assert.ok(names.includes('ui_snapshot'));
+    assert.ok(names.includes('ui_policy'));
+    assert.ok(names.includes('ui_compute'));
+    assert.ok(names.includes('ui_portfolio'));
 
     const centerTool = toolsRes.tools.find((t) => t.name === 'codex_swarm_center');
     const meta = centerTool?._meta ?? {};
@@ -248,7 +252,87 @@ async function main() {
     assert.ok(readText.includes('Scoped DB schema'), 'codex_swarm_read should include group channels by default');
     console.log('7. Verified v1.0.0 strict validation, pinned contracts, artifact binary serving, multimodal inspect, and all-channel read');
 
-    console.log('8. E2E PASS: Two-surface Agy-Codex-Swarms v1.0.0 architecture verified!');
+    // Verify unified Command Center & Compute Broker MCP tools over real stdio
+    const policyRes = await client.callTool({
+      name: 'ui_policy',
+      arguments: { action: 'get' },
+    });
+    assert.ok(!policyRes.isError, 'ui_policy(get) should succeed');
+    const policyData = policyRes.structuredContent;
+    assert.ok(policyData?.policy?.bands && policyData?.policy?.normalModels, 'ui_policy should return valid policy');
+    assert.ok(
+      Array.isArray(policyData?.availableModels?.codex) &&
+        Array.isArray(policyData?.availableModels?.gemini) &&
+        Array.isArray(policyData?.availableModels?.claude),
+      'ui_policy should return availableModels for codex, gemini, and claude',
+    );
+
+    const computeRes = await client.callTool({
+      name: 'ui_compute',
+      arguments: { action: 'get' },
+    });
+    assert.ok(!computeRes.isError, 'ui_compute(get) should succeed');
+    const computeData = computeRes.structuredContent;
+    assert.ok(computeData?.config?.cloudBudget, 'ui_compute should return config');
+    assert.ok(
+      computeData?.budgetGuard && typeof computeData.budgetGuard.effectiveMonthlyHardStopUsd === 'number',
+      'ui_compute should return budgetGuard',
+    );
+    assert.ok(
+      computeData?.analytics &&
+        typeof computeData.analytics.last24hUsd === 'number' &&
+        typeof computeData.analytics.last7dUsd === 'number' &&
+        typeof computeData.analytics.activeHourlyBurnUsd === 'number' &&
+        typeof computeData.analytics.projectedMonthEndUsd === 'number',
+      'ui_compute should return burn analytics',
+    );
+    assert.ok(
+      computeData?.gcpCpuPins?.['0-9'] && computeData?.gcpCpuPins?.['10-15'],
+      'ui_compute should return pin-isolated gcpCpuPins (0-9 & 10-15)',
+    );
+    assert.ok(
+      computeData?.poolStatus?.['gcp-cpu'] &&
+        computeData?.poolStatus?.['gcp-gpu'] &&
+        computeData?.poolStatus?.vps &&
+        computeData?.poolStatus?.['local-build'],
+      'ui_compute should return poolStatus for all compute pools',
+    );
+
+    const portfolioRes = await client.callTool({
+      name: 'ui_portfolio',
+      arguments: { refresh: false },
+    });
+    assert.ok(!portfolioRes.isError, 'ui_portfolio should respond cleanly without error');
+    assert.equal(
+      typeof portfolioRes.structuredContent?.available,
+      'boolean',
+      'ui_portfolio should return structured availability flag',
+    );
+
+    const resStatus = await client.callTool({
+      name: 'codex_swarm_resources',
+      arguments: { action: 'status' },
+    });
+    assert.ok(!resStatus.isError, 'codex_swarm_resources(status) should succeed');
+    const resStatusData = resStatus.structuredContent;
+    assert.ok(resStatusData?.config && resStatusData?.budgetGuard && resStatusData?.analytics, 'resources status should return structured telemetry');
+    assert.ok(resStatusData?.gcpCpuPins?.['0-9'] && resStatusData?.poolStatus?.['gcp-cpu'], 'resources status should include gcpCpuPins & poolStatus');
+
+    const resRoute = await client.callTool({
+      name: 'codex_swarm_resources',
+      arguments: { action: 'route', project: 'bay9', profile: 'heavy-cpu' },
+    });
+    assert.ok(!resRoute.isError, 'codex_swarm_resources(route) should succeed');
+    const routeData = resRoute.structuredContent;
+    assert.equal(routeData?.project, 'bay9');
+    assert.equal(routeData?.profile, 'heavy-cpu');
+    assert.ok(typeof routeData?.target === 'string' && routeData.target.length > 0, 'route should include target');
+    assert.ok(typeof routeData?.pool === 'string' && routeData.pool.length > 0, 'route should include pool');
+    assert.equal(typeof routeData?.allowed, 'boolean', 'route should include boolean allowed');
+    assert.ok(typeof routeData?.suggestedPrefix === 'string' && routeData.suggestedPrefix.length > 0, 'route should include suggestedPrefix');
+    console.log('8. Verified unified MCP tools: ui_policy, ui_compute (analytics/budgetGuard/pins), ui_portfolio, and codex_swarm_resources (status/route)');
+
+    console.log('9. E2E PASS: Two-surface Agy-Codex-Swarms v1.0.0 architecture verified!');
   } finally {
     await client.close();
     rmSync(tempData, { recursive: true, force: true });
