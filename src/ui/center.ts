@@ -4419,6 +4419,12 @@ function wireEvents(): void {
       return;
     }
 
+    const manJumpBtn = target.closest<HTMLElement>('[data-man-jump]');
+    if (manJumpBtn?.dataset.manJump) {
+      document.getElementById(manJumpBtn.dataset.manJump)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+
     const copyPromptBtn = target.closest<HTMLElement>('[data-copy-text]');
     if (copyPromptBtn?.dataset.copyText) {
       await copyText(copyPromptBtn.dataset.copyText, 'prompt');
