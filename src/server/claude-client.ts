@@ -4,7 +4,8 @@ import { EventEmitter } from 'node:events';
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { createInterface } from 'node:readline';
+import type { Readable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { inferMimeType } from './board-store.js';
 import type { JsonRpcServerRequest } from './codex-client.js';
@@ -42,6 +43,334 @@ const EMPTY_USAGE: UsageCounters = {
 
 const VALID_CLAUDE_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 const DEFAULT_PERSISTENT_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_STDOUT_CLOSE_GRACE_MS = 250;
+const MAX_STDERR_HEAD_CHARS = 2048;
+const MAX_STDERR_TAIL_CHARS = 2048;
+const MAX_ERROR_EXCERPT_CHARS = 320;
+const MAX_WARNINGS_PER_STREAM = 3;
+export const DEFAULT_MAX_NDJSON_LINE_BYTES = 16 * 1024 * 1024;
+
+class BoundedStderrBuffer {
+  private readonly decoder = new StringDecoder('utf8');
+  private head = '';
+  private tail = '';
+  private truncated = false;
+  private flushed = false;
+
+  constructor(
+    private readonly headMax = MAX_STDERR_HEAD_CHARS,
+    private readonly tailMax = MAX_STDERR_TAIL_CHARS,
+  ) {}
+
+  reset(): void {
+    this.head = '';
+    this.tail = '';
+    this.truncated = false;
+  }
+
+  push(chunk: Buffer | string): void {
+    const decoded = typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
+    if (decoded) this.appendText(decoded);
+  }
+
+  private appendText(textChunk: string): void {
+    if (!this.truncated) {
+      const remainingHead = this.headMax - this.head.length;
+      if (textChunk.length <= remainingHead) {
+        this.head += textChunk;
+        return;
+      }
+      this.head += textChunk.slice(0, remainingHead);
+      const overflow = textChunk.slice(remainingHead);
+      this.truncated = true;
+      this.tail = overflow.length > this.tailMax ? overflow.slice(-this.tailMax) : overflow;
+      return;
+    }
+    this.tail = (this.tail + textChunk).slice(-this.tailMax);
+  }
+
+  flush(): string {
+    if (!this.flushed) {
+      this.flushed = true;
+      const rem = this.decoder.end();
+      if (rem) this.appendText(rem);
+    }
+    return this.getText();
+  }
+
+  getText(): string {
+    if (!this.truncated || !this.tail) return this.head;
+    return `${this.head}\n${this.tail}`;
+  }
+}
+
+export interface ClaudeErrorContext {
+  streamError?: string;
+  stderr?: string;
+  cause?: unknown;
+  exitCode?: number | null;
+  signal?: NodeJS.Signals | null;
+  reason?: string;
+}
+
+function defaultDiagnosticWarning(msg: string): void {
+  process.stderr.write(`[agy-codex-swarms:claude] ${msg}\n`);
+}
+
+function sanitizeBoundedExcerpt(raw: string | undefined, maxLen = MAX_ERROR_EXCERPT_CHARS): string {
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(' | ');
+  if (!cleaned) return '';
+  if (cleaned.length <= maxLen) return cleaned;
+  const headLen = Math.ceil((maxLen - 3) * 0.58);
+  const tailLen = Math.max(24, maxLen - 3 - headLen);
+  return `${cleaned.slice(0, headLen).trimEnd()} … ${cleaned.slice(-tailLen).trimStart()}`;
+}
+
+export function classifyClaudeError(ctx: ClaudeErrorContext): string {
+  const causeErr = ctx.cause instanceof Error ? ctx.cause : null;
+  const causeCode = (ctx.cause as NodeJS.ErrnoException | null | undefined)?.code;
+  const causeMsg = causeErr?.message ?? (typeof ctx.cause === 'string' ? ctx.cause : '');
+  if (
+    !ctx.stderr?.trim() &&
+    !ctx.streamError?.trim() &&
+    !ctx.signal &&
+    !ctx.reason &&
+    /^Claude /i.test(causeMsg)
+  ) {
+    return causeMsg;
+  }
+  const rawParts = [ctx.streamError?.trim(), ctx.stderr?.trim(), causeMsg.trim()].filter((s): s is string => Boolean(s));
+  const combined = rawParts.join('\n');
+  const excerpt = sanitizeBoundedExcerpt(ctx.streamError?.trim() || ctx.stderr?.trim() || causeMsg);
+  const stderrOnlyExcerpt =
+    ctx.streamError?.trim() && ctx.stderr?.trim() && !ctx.streamError.includes(ctx.stderr.trim().slice(0, 60))
+      ? sanitizeBoundedExcerpt(ctx.stderr, 200)
+      : '';
+
+  if (
+    causeCode === 'ENOENT' ||
+    /\bENOENT\b|command not found|not recognized as an internal or external command/i.test(combined)
+  ) {
+    const detail = excerpt ? ` (${excerpt})` : '';
+    return `Claude CLI binary not found (ENOENT). Install Claude Code CLI (\`claude\`) or set CLAUDE_BIN.${detail}`;
+  }
+  if (causeCode === 'EACCES' || /\bEACCES\b|permission denied.*claude/i.test(combined)) {
+    const detail = excerpt ? ` (${excerpt})` : '';
+    return `Claude CLI binary is not executable (EACCES). Check permissions or CLAUDE_BIN.${detail}`;
+  }
+  if (
+    /\b429\b|rate[\s_-]*limit|too many requests|quota[\s_-]*(exceeded|exhausted|reached)|insufficient[\s_-]*quota|RESOURCE_EXHAUSTED|usage limit|limit reached|overloaded_error|overloaded|capacity/i.test(
+      combined,
+    )
+  ) {
+    return excerpt
+      ? `Claude rate limit / quota reached (429): ${excerpt}`
+      : 'Claude rate limit / quota reached (429)';
+  }
+  if (
+    /\b401\b|\b403\b|unauthenticated|unauthorized|authentication[\s_-]*(failed|error|required)|invalid[\s_-]*api[\s_-]*key|api key.*invalid|oauth.*(expired|invalid|revoked)|token[\s_-]*(expired|invalid|revoked)|not logged in|please log ?in|sign in|login required|credentials.*(expired|invalid|missing)|permission_error/i.test(
+      combined,
+    )
+  ) {
+    return excerpt
+      ? `Claude authentication failed / expired — run \`claude login\` to re-authenticate: ${excerpt}`
+      : 'Claude authentication failed / expired — run `claude login` to re-authenticate';
+  }
+  if (ctx.signal) {
+    const detail = excerpt ? `: ${excerpt}` : '';
+    return `Claude process terminated by signal ${ctx.signal}${detail}`;
+  }
+  if (ctx.reason) {
+    const detail = excerpt ? `: ${excerpt}` : '';
+    return `Claude ${ctx.reason}${detail}`;
+  }
+  if (ctx.streamError?.trim()) {
+    const main = sanitizeBoundedExcerpt(ctx.streamError, MAX_ERROR_EXCERPT_CHARS);
+    return stderrOnlyExcerpt ? `${main} (stderr: ${stderrOnlyExcerpt})` : main;
+  }
+  if (excerpt) {
+    return excerpt;
+  }
+  return `claude exited unexpectedly (${ctx.signal ?? ctx.exitCode ?? 'unknown'})`;
+}
+
+function isStdinWritable(stdin: NodeJS.WritableStream | null | undefined): boolean {
+  if (!stdin) return false;
+  const w = stdin as NodeJS.WritableStream & {
+    destroyed?: boolean;
+    writableEnded?: boolean;
+    writableFinished?: boolean;
+    writable?: boolean;
+    errored?: Error | null;
+  };
+  return !w.destroyed && !w.writableEnded && !w.writableFinished && w.writable !== false && !w.errored;
+}
+
+export interface NdjsonLineReaderOptions {
+  maxLineBytes?: number;
+  onLine: (line: string) => void;
+  onOversizedLine?: (droppedBytes: number, maxLineBytes: number) => void;
+  onEnd?: () => void;
+  onError?: (err: Error) => void;
+}
+
+/**
+ * Bounded, UTF-8 multi-byte safe NDJSON line reader built on StringDecoder.
+ * - Reassembles split chunks (including multi-byte UTF-8 sequences split mid-codepoint).
+ * - Drops oversized single lines without buffering unbounded memory, then resumes on next `\n`.
+ * - Flushes trailing incomplete lines on stream end/close or explicit `flush()`.
+ */
+export class NdjsonLineReader {
+  private readonly decoder = new StringDecoder('utf8');
+  private readonly maxLineBytes: number;
+  private buffer = '';
+  private bufferedBytes = 0;
+  private discardingOversized = false;
+  private discardedBytes = 0;
+  private closed = false;
+  private flushed = false;
+  private endNotified = false;
+  private readonly onDataBound: (chunk: Buffer | string) => void;
+  private readonly onEndBound: () => void;
+  private readonly onCloseBound: () => void;
+  private readonly onErrorBound: (err: Error) => void;
+
+  constructor(
+    private readonly stream: Readable,
+    private readonly opts: NdjsonLineReaderOptions,
+  ) {
+    this.maxLineBytes = Math.max(64, opts.maxLineBytes ?? DEFAULT_MAX_NDJSON_LINE_BYTES);
+    this.onDataBound = (chunk) => {
+      if (this.closed) return;
+      const decoded = typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
+      if (decoded) this.pushText(decoded);
+    };
+    this.onEndBound = () => {
+      if (this.closed) return;
+      this.flush();
+      this.notifyEnd();
+    };
+    this.onCloseBound = () => {
+      if (this.closed) return;
+      this.flush();
+      this.notifyEnd();
+    };
+    this.onErrorBound = (err) => {
+      if (this.closed) return;
+      this.opts.onError?.(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    stream.on('data', this.onDataBound);
+    stream.on('end', this.onEndBound);
+    stream.on('close', this.onCloseBound);
+    stream.on('error', this.onErrorBound);
+  }
+
+  private notifyEnd(): void {
+    if (this.endNotified || this.closed) return;
+    this.endNotified = true;
+    this.opts.onEnd?.();
+  }
+
+  private emitRawLine(rawLine: string): void {
+    if (this.closed) return;
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!line.trim()) return;
+    this.opts.onLine(line);
+  }
+
+  private pushText(textChunk: string): void {
+    let start = 0;
+    while (start < textChunk.length && !this.closed) {
+      const nl = textChunk.indexOf('\n', start);
+      if (nl === -1) {
+        const frag = textChunk.slice(start);
+        const fragBytes = Buffer.byteLength(frag, 'utf8');
+        if (this.discardingOversized) {
+          this.discardedBytes += fragBytes;
+          return;
+        }
+        if (this.bufferedBytes + fragBytes > this.maxLineBytes) {
+          this.discardedBytes = this.bufferedBytes + fragBytes;
+          this.buffer = '';
+          this.bufferedBytes = 0;
+          this.discardingOversized = true;
+          return;
+        }
+        this.buffer += frag;
+        this.bufferedBytes += fragBytes;
+        return;
+      }
+
+      const seg = textChunk.slice(start, nl);
+      start = nl + 1;
+      const segBytes = Buffer.byteLength(seg, 'utf8');
+      if (this.discardingOversized) {
+        this.discardedBytes += segBytes;
+        const dropped = this.discardedBytes;
+        this.discardingOversized = false;
+        this.discardedBytes = 0;
+        this.opts.onOversizedLine?.(dropped, this.maxLineBytes);
+        continue;
+      }
+      if (this.bufferedBytes + segBytes > this.maxLineBytes) {
+        const dropped = this.bufferedBytes + segBytes;
+        this.buffer = '';
+        this.bufferedBytes = 0;
+        this.opts.onOversizedLine?.(dropped, this.maxLineBytes);
+        continue;
+      }
+      const rawLine = this.buffer ? this.buffer + seg : seg;
+      this.buffer = '';
+      this.bufferedBytes = 0;
+      this.emitRawLine(rawLine);
+    }
+  }
+
+  flush(): void {
+    if (this.flushed || this.closed) return;
+    this.flushed = true;
+    const tail = this.decoder.end();
+    if (tail) this.pushText(tail);
+    if (this.closed) return;
+    if (this.discardingOversized) {
+      const dropped = this.discardedBytes;
+      this.discardingOversized = false;
+      this.discardedBytes = 0;
+      this.opts.onOversizedLine?.(dropped, this.maxLineBytes);
+      return;
+    }
+    if (this.buffer) {
+      const rawLine = this.buffer;
+      this.buffer = '';
+      this.bufferedBytes = 0;
+      this.emitRawLine(rawLine);
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.buffer = '';
+    this.bufferedBytes = 0;
+    this.discardingOversized = false;
+    this.discardedBytes = 0;
+    this.stream.off('data', this.onDataBound);
+    this.stream.off('end', this.onEndBound);
+    this.stream.off('close', this.onCloseBound);
+    this.stream.off('error', this.onErrorBound);
+    // Keep a no-op error listener so late stream teardown errors cannot go uncaught.
+    if (this.stream.listenerCount('error') === 0) {
+      this.stream.on('error', () => {});
+    }
+  }
+}
 
 const READ_ONLY_ALLOWED_TOOLS = [
   'Read',
@@ -65,6 +394,8 @@ const READ_ONLY_DISALLOWED_TOOLS = ['Edit', 'Write', 'NotebookEdit'];
 
 interface PendingClaudeControlRequest {
   session: ClaudePersistentSession;
+  threadId: string;
+  turnId: string;
   requestId: string;
   input: Json;
   permissionSuggestions: Json[];
@@ -80,44 +411,149 @@ interface ActivePersistentTurn {
 class ClaudePersistentSession {
   readonly proc: ChildProcess;
   readonly configKey: string;
-  readonly lines: ReturnType<typeof createInterface>;
+  readonly reader: NdjsonLineReader | null;
   closed = false;
-  stderr = '';
   activeTurn: ActivePersistentTurn | null = null;
+  private readonly stderrBuf = new BoundedStderrBuffer();
+  private warningCount = 0;
   private idleTimer: NodeJS.Timeout | null = null;
+  private interruptTimer: NodeJS.Timeout | null = null;
+  private stdoutCloseTimer: NodeJS.Timeout | null = null;
+  private stopProcessEnd: (() => void) | null = null;
 
   constructor(
     proc: ChildProcess,
     configKey: string,
     private st: ClaudeThreadState,
     private idleTimeoutMs: number,
+    private maxLineBytes: number,
+    private stdoutCloseGraceMs: number,
+    private onWarning: (msg: string) => void,
     private onControlRequest: (session: ClaudePersistentSession, ev: Json) => void,
+    private onTurnSettled: (session: ClaudePersistentSession) => void,
+    private onSessionClosed: (session: ClaudePersistentSession, reason: string) => void,
   ) {
     this.proc = proc;
     this.configKey = configKey;
-    this.lines = createInterface({ input: proc.stdout! });
 
-    proc.once('error', (err) => this.handleClose(err));
-    proc.stdin?.on('error', (err) => this.handleClose(err));
-    this.lines.on('error', (err) => this.handleClose(err));
-    proc.stderr?.on('data', (chunk) => {
-      this.stderr = (this.stderr + chunk).slice(-4096);
+    proc.once('error', (err) => {
+      const msg = classifyClaudeError({ cause: err, stderr: this.stderrBuf.flush() });
+      this.handleClose(new Error(msg));
     });
-    onProcessEnd(proc, (code, signal) => {
-      const msg = this.stderr.trim() || `claude exited unexpectedly (${signal ?? code})`;
-      const turn = this.activeTurn;
-      if (turn && code === 0 && !turn.output.streamError) {
-        this.activeTurn = null;
-        this.close();
-        turn.resolve();
-      } else {
-        this.handleClose(new Error(turn?.output.streamError || msg));
+    proc.stdin?.on('error', (err) => {
+      if (this.closed || this.st.interrupted) {
+        this.handleClose();
+        return;
       }
+      const msg = classifyClaudeError({ cause: err, stderr: this.stderrBuf.flush(), reason: 'stdin error' });
+      this.handleClose(new Error(msg));
     });
-    this.lines.on('line', (line) => {
+    proc.stderr?.on('error', () => {});
+    proc.stderr?.on('data', (chunk: Buffer | string) => {
+      this.stderrBuf.push(chunk);
+    });
+    proc.stderr?.once('end', () => {
+      this.stderrBuf.flush();
+    });
+
+    this.stopProcessEnd = onProcessEnd(proc, (code, signal) => {
       if (this.closed) return;
-      this.handleLine(line);
+      this.reader?.flush();
+      const stderrText = this.stderrBuf.flush();
+      const turn = this.activeTurn;
+      if (!turn) {
+        this.close();
+        return;
+      }
+      if (this.st.interrupted) {
+        this.handleClose();
+        return;
+      }
+      const msg = classifyClaudeError({
+        streamError: turn.output.streamError,
+        stderr: stderrText,
+        exitCode: code,
+        signal,
+      });
+      this.handleClose(new Error(msg));
     });
+
+    if (!proc.stdout) {
+      this.reader = null;
+      queueMicrotask(() => this.handleClose(new Error('Claude process stdout unavailable')));
+      return;
+    }
+
+    this.reader = new NdjsonLineReader(proc.stdout, {
+      maxLineBytes: this.maxLineBytes,
+      onLine: (line) => {
+        if (this.closed) return;
+        this.handleLine(line);
+      },
+      onOversizedLine: (droppedBytes, limit) => {
+        this.warnBounded(`dropped oversized NDJSON stdout line (${droppedBytes} bytes > ${limit} byte cap)`);
+      },
+      onError: (err) => {
+        const msg = classifyClaudeError({ cause: err, stderr: this.stderrBuf.flush(), reason: 'stdout read error' });
+        this.handleClose(new Error(msg));
+      },
+      onEnd: () => {
+        if (this.closed) return;
+        if (!this.activeTurn) {
+          this.close();
+          return;
+        }
+        this.armStdoutCloseTimer();
+      },
+    });
+  }
+
+  private warnBounded(msg: string): void {
+    if (this.warningCount < MAX_WARNINGS_PER_STREAM) {
+      this.warningCount += 1;
+      this.onWarning(msg);
+    } else if (this.warningCount === MAX_WARNINGS_PER_STREAM) {
+      this.warningCount += 1;
+      this.onWarning('further NDJSON stream warnings suppressed for this session');
+    }
+  }
+
+  private clearInterruptTimer(): void {
+    if (this.interruptTimer) {
+      clearTimeout(this.interruptTimer);
+      this.interruptTimer = null;
+    }
+  }
+
+  private clearStdoutCloseTimer(): void {
+    if (this.stdoutCloseTimer) {
+      clearTimeout(this.stdoutCloseTimer);
+      this.stdoutCloseTimer = null;
+    }
+  }
+
+  private armStdoutCloseTimer(): void {
+    this.clearStdoutCloseTimer();
+    const graceMs = Math.max(10, this.stdoutCloseGraceMs);
+    this.stdoutCloseTimer = setTimeout(() => {
+      this.stdoutCloseTimer = null;
+      if (this.closed) return;
+      if (!this.activeTurn) {
+        this.close();
+        return;
+      }
+      if (this.st.interrupted) {
+        this.handleClose();
+        return;
+      }
+      const msg = classifyClaudeError({
+        streamError: this.activeTurn.output.streamError,
+        stderr: this.stderrBuf.flush(),
+        reason: 'stdout closed unexpectedly mid-turn',
+      });
+      this.handleClose(new Error(msg));
+    }, graceMs);
+    this.stdoutCloseTimer.unref?.();
   }
 
   isAlive(): boolean {
@@ -126,7 +562,7 @@ class ClaudePersistentSession {
       this.proc.exitCode == null &&
       this.proc.signalCode == null &&
       !this.proc.killed &&
-      Boolean(this.proc.stdin && !this.proc.stdin.destroyed && !this.proc.stdin.writableEnded)
+      isStdinWritable(this.proc.stdin)
     );
   }
 
@@ -145,24 +581,42 @@ class ClaudePersistentSession {
   }
 
   sendRaw(payload: Json): void {
-    if (!this.isAlive() || !this.proc.stdin) {
+    if (!this.isAlive() || !isStdinWritable(this.proc.stdin)) {
       throw new Error('claude stream-json stdin closed');
     }
-    this.proc.stdin.write(JSON.stringify(payload) + '\n');
+    const serialized = JSON.stringify(payload) + '\n';
+    try {
+      this.proc.stdin!.write(serialized, (err) => {
+        if (err && !this.closed) {
+          if (this.st.interrupted) {
+            this.handleClose();
+          } else {
+            const msg = classifyClaudeError({ cause: err, stderr: this.stderrBuf.flush(), reason: 'stdin write failed' });
+            this.handleClose(new Error(msg));
+          }
+        }
+      });
+    } catch (err) {
+      const msg = classifyClaudeError({ cause: err, stderr: this.stderrBuf.flush(), reason: 'stdin closed' });
+      this.handleClose(this.st.interrupted ? undefined : new Error(msg));
+      throw new Error('claude stream-json stdin closed');
+    }
   }
 
   runTurn(turnId: string, prompt: string, output: ClaudeTurnOutput, images?: RuntimeImageInput[]): Promise<void> {
     if (!this.isAlive()) return Promise.reject(new Error('claude persistent session is closed'));
     if (this.activeTurn) return Promise.reject(new Error('claude persistent session already has an active turn'));
     this.clearIdleTimer();
+    this.stderrBuf.reset();
     return new Promise<void>((resolve, reject) => {
       this.activeTurn = { turnId, output, resolve, reject };
       try {
         this.sendRaw(buildStreamUserMessage(prompt, images));
       } catch (err) {
         this.activeTurn = null;
-        this.close();
-        reject(err instanceof Error ? err : new Error(String(err)));
+        const wrapped = err instanceof Error ? err : new Error(String(err));
+        this.handleClose(wrapped);
+        reject(wrapped);
       }
     });
   }
@@ -177,6 +631,7 @@ class ClaudePersistentSession {
   interruptActive(): void {
     const active = this.activeTurn;
     if (!active) return;
+    this.clearInterruptTimer();
     if (this.isAlive()) {
       try {
         this.sendRaw({
@@ -188,13 +643,18 @@ class ClaudePersistentSession {
         this.close();
         return;
       }
-      const killTimer = setTimeout(() => {
+      this.interruptTimer = setTimeout(() => {
+        this.interruptTimer = null;
         if (this.activeTurn === active) this.close();
       }, 1500);
-      killTimer.unref?.();
+      this.interruptTimer.unref?.();
     } else {
       this.close();
     }
+  }
+
+  closeWithError(err: Error): void {
+    this.handleClose(err);
   }
 
   close(): void {
@@ -205,26 +665,34 @@ class ClaudePersistentSession {
     if (this.closed) return;
     this.closed = true;
     this.clearIdleTimer();
-    this.lines.close();
+    this.clearInterruptTimer();
+    this.clearStdoutCloseTimer();
+    this.stopProcessEnd?.();
+    this.stopProcessEnd = null;
+    this.reader?.close();
     if (this.st.persistentSession === this) this.st.persistentSession = null;
     if (this.st.activeProc === this.proc) this.st.activeProc = null;
+
+    const reason = err?.message ?? (this.st.interrupted ? 'turn interrupted' : 'claude persistent session closed');
+    this.onSessionClosed(this, reason);
+
     const pending = this.activeTurn;
     this.activeTurn = null;
     if (pending) {
-      if (this.st.interrupted && !err) {
-        pending.resolve();
-      } else if (this.st.interrupted) {
+      if (this.st.interrupted) {
         pending.resolve();
       } else {
-        pending.reject(err ?? new Error('claude persistent session closed'));
+        pending.reject(err ?? new Error(reason));
       }
     }
     terminateProcessTree(this.proc);
   }
 
   private handleLine(line: string): void {
-    const event = parseLine(line);
-    if (!Object.keys(event).length) return;
+    const event = parseNdjsonLine(line, (bad) => {
+      this.warnBounded(`ignored malformed NDJSON line: ${sanitizeBoundedExcerpt(bad, 160)}`);
+    });
+    if (!event) return;
     const sid = event.session_id ?? event.sessionId;
     if (typeof sid === 'string' && sid) {
       this.st.sessionId = sid;
@@ -232,7 +700,9 @@ class ClaudePersistentSession {
     }
 
     if (event.type === 'control_request') {
-      this.onControlRequest(this, event);
+      if (!this.closed && this.isAlive()) {
+        this.onControlRequest(this, event);
+      }
       return;
     }
 
@@ -243,8 +713,12 @@ class ClaudePersistentSession {
     active.output.update(event);
     if (event.type === 'result') {
       this.activeTurn = null;
+      this.clearInterruptTimer();
+      this.clearStdoutCloseTimer();
+      this.onTurnSettled(this);
       if (active.output.streamError && !this.st.interrupted) {
-        active.reject(new Error(active.output.streamError));
+        const msg = classifyClaudeError({ streamError: active.output.streamError, stderr: this.stderrBuf.getText() });
+        active.reject(new Error(msg));
       } else {
         this.armIdleTimer();
         active.resolve();
@@ -297,14 +771,22 @@ export function normalizeClaudeEffort(effort?: string | null): string | undefine
 }
 
 function object(value: unknown): Json {
-  return value && typeof value === 'object' ? (value as Json) : {};
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : {};
 }
 
-function parseLine(line: string): Json {
+export function parseNdjsonLine(line: string, onMalformed?: (rawLine: string) => void): Json | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
   try {
-    return object(JSON.parse(line));
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Json;
+    }
+    onMalformed?.(trimmed);
+    return null;
   } catch {
-    return {};
+    onMalformed?.(trimmed);
+    return null;
   }
 }
 
@@ -420,7 +902,7 @@ function terminateProcessTree(proc: ChildProcess): void {
   const killChild = () => {
     if (!running()) return;
     try {
-      proc.stdin?.end();
+      if (isStdinWritable(proc.stdin)) proc.stdin!.end();
     } catch {
       /* pipe already closed */
     }
@@ -444,17 +926,37 @@ function terminateProcessTree(proc: ChildProcess): void {
   killChild();
 }
 
-function onProcessEnd(proc: ChildProcess, callback: (code: number | null, signal: NodeJS.Signals | null) => void) {
+function onProcessEnd(
+  proc: ChildProcess,
+  callback: (code: number | null, signal: NodeJS.Signals | null) => void,
+): () => void {
   let timer: NodeJS.Timeout | undefined;
-  const close = (code: number | null, signal: NodeJS.Signals | null) => {
-    clearTimeout(timer);
-    proc.off('close', close);
+  let fired = false;
+  const cleanup = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    proc.off('close', onClose);
+    proc.off('exit', onExit);
+  };
+  const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (fired) return;
+    fired = true;
+    cleanup();
     callback(code, signal);
   };
-  proc.once('close', close);
-  proc.once('exit', (code, signal) => {
-    timer = setTimeout(close, 250, code, signal);
-  });
+  const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+    finish(code, signal);
+  };
+  const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (fired || timer) return;
+    timer = setTimeout(finish, 250, code, signal);
+    timer.unref?.();
+  };
+  proc.once('close', onClose);
+  proc.once('exit', onExit);
+  return cleanup;
 }
 
 /** Parse Claude Code's `rate_limit_event` payload into a normalized rateLimits notification. */
@@ -825,6 +1327,9 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
   private claudeHomeDir: string;
   private persistentIdleTimeoutMs: number;
   private disablePersistent: boolean;
+  private maxLineBytes: number;
+  private stdoutCloseGraceMs: number;
+  private onWarning: (msg: string) => void;
 
   constructor(
     private opts: {
@@ -833,6 +1338,9 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
       claudeHomeDir?: string;
       persistentIdleTimeoutMs?: number;
       disablePersistent?: boolean;
+      maxLineBytes?: number;
+      stdoutCloseGraceMs?: number;
+      onWarning?: (msg: string) => void;
     } = {},
   ) {
     super();
@@ -840,6 +1348,14 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
     this.claudeHomeDir = opts.claudeHomeDir ?? join(homedir(), '.claude');
     this.persistentIdleTimeoutMs = opts.persistentIdleTimeoutMs ?? DEFAULT_PERSISTENT_IDLE_TIMEOUT_MS;
     this.disablePersistent = Boolean(opts.disablePersistent);
+    this.maxLineBytes = opts.maxLineBytes ?? DEFAULT_MAX_NDJSON_LINE_BYTES;
+    this.stdoutCloseGraceMs = opts.stdoutCloseGraceMs ?? DEFAULT_STDOUT_CLOSE_GRACE_MS;
+    this.onWarning = opts.onWarning ?? defaultDiagnosticWarning;
+  }
+
+  /** Return IDs of currently pending interactive approval requests (for diagnostics/tests). */
+  getPendingControlRequestIds(): string[] {
+    return [...this.pendingControlRequests.keys()];
   }
 
   getBinaryInfo(forceRefresh = false): RuntimeBinaryInfo {
@@ -903,49 +1419,109 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
     const cmd = isCmdShim && process.platform === 'win32' ? `"${info.path}"` : info.path;
 
     return new Promise<Json>((resolve, reject) => {
-      const proc = this.spawnFn(cmd, args, {
-        env: workerEnv(),
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        shell: isCmdShim,
-      });
+      let proc: ChildProcess;
+      try {
+        proc = this.spawnFn(cmd, args, {
+          env: workerEnv(),
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+          shell: isCmdShim,
+        });
+      } catch (err) {
+        reject(new Error(classifyClaudeError({ cause: err })));
+        return;
+      }
       let settled = false;
-      let stderr = '';
+      const stderrBuf = new BoundedStderrBuffer();
       let captured: Json | null = null;
-      const lines = createInterface({ input: proc.stdout! });
+      let warningCount = 0;
+      let reader: NdjsonLineReader | null = null;
+      let stdoutCloseTimer: NodeJS.Timeout | null = null;
+      let stopProcessEnd: (() => void) | null = null;
+
+      const warn = (msg: string) => {
+        if (warningCount < MAX_WARNINGS_PER_STREAM) {
+          warningCount += 1;
+          this.onWarning(msg);
+        }
+      };
+
       const done = (err?: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        lines.close();
+        if (stdoutCloseTimer) {
+          clearTimeout(stdoutCloseTimer);
+          stdoutCloseTimer = null;
+        }
+        stopProcessEnd?.();
+        stopProcessEnd = null;
+        reader?.close();
         terminateProcessTree(proc);
         if (err) reject(err);
         else if (captured) resolve(captured);
-        else reject(new Error(stderr.trim() || 'Claude CLI did not emit rate_limit_event'));
+        else reject(new Error(classifyClaudeError({ stderr: stderrBuf.flush(), reason: 'did not emit rate_limit_event' })));
       };
+
       const timer = setTimeout(() => done(new Error(`claude usage probe timed out after ${timeoutMs}ms`)), timeoutMs);
       timer.unref?.();
-      proc.stderr?.on('data', (c) => {
-        if (stderr.length < 4096) stderr += c.toString('utf8');
+
+      proc.stderr?.on('error', () => {});
+      proc.stderr?.on('data', (c: Buffer | string) => {
+        stderrBuf.push(c);
       });
-      proc.once('error', (err) => done(err));
-      lines.on('line', (line) => {
-        const ev = parseLine(line);
-        if (ev.type === 'rate_limit_event') {
-          const parsed = parseClaudeRateLimitEvent(ev.rate_limit_info);
-          if (parsed) {
-            captured = parsed;
-            done();
+      proc.stderr?.once('end', () => {
+        stderrBuf.flush();
+      });
+      proc.once('error', (err) => done(new Error(classifyClaudeError({ cause: err, stderr: stderrBuf.flush() }))));
+
+      if (!proc.stdout) {
+        done(new Error('Claude usage probe stdout unavailable'));
+        return;
+      }
+
+      reader = new NdjsonLineReader(proc.stdout, {
+        maxLineBytes: this.maxLineBytes,
+        onLine: (line) => {
+          const ev = parseNdjsonLine(line, (bad) => warn(`ignored malformed usage probe NDJSON: ${sanitizeBoundedExcerpt(bad, 120)}`));
+          if (ev && ev.type === 'rate_limit_event') {
+            const parsed = parseClaudeRateLimitEvent(ev.rate_limit_info);
+            if (parsed) {
+              captured = parsed;
+              done();
+            }
           }
-        }
+        },
+        onOversizedLine: (dropped, limit) => warn(`dropped oversized usage probe line (${dropped} > ${limit} bytes)`),
+        onError: (err) => done(new Error(classifyClaudeError({ cause: err, stderr: stderrBuf.flush() }))),
+        onEnd: () => {
+          if (settled) return;
+          if (captured) {
+            done();
+            return;
+          }
+          const graceMs = Math.max(10, this.stdoutCloseGraceMs);
+          stdoutCloseTimer = setTimeout(() => {
+            stdoutCloseTimer = null;
+            if (settled) return;
+            done(
+              new Error(
+                classifyClaudeError({
+                  stderr: stderrBuf.flush(),
+                  reason: 'usage probe stdout closed unexpectedly before emitting rate_limit_event',
+                }),
+              ),
+            );
+          }, graceMs);
+          stdoutCloseTimer.unref?.();
+        },
       });
-      lines.once('close', () => {
-        if (captured) done();
-      });
-      onProcessEnd(proc, (code, signal) => {
+
+      stopProcessEnd = onProcessEnd(proc, (code, signal) => {
+        reader?.flush();
         setImmediate(() => {
           if (captured) done();
-          else done(new Error(stderr.trim() || `claude usage probe exited (${signal ?? code})`));
+          else done(new Error(classifyClaudeError({ stderr: stderrBuf.flush(), exitCode: code, signal })));
         });
       });
     });
@@ -1067,13 +1643,36 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
     return { activeCount, earliestRecentStart };
   }
 
+  private clearPendingControlRequests(
+    predicate: (pending: PendingClaudeControlRequest) => boolean,
+    reason: string,
+  ): void {
+    for (const [rpcId, pending] of [...this.pendingControlRequests.entries()]) {
+      if (!predicate(pending)) continue;
+      this.pendingControlRequests.delete(rpcId);
+      this.emit('serverRequestCancelled', {
+        id: rpcId,
+        runtime: this.runtime,
+        threadId: pending.threadId,
+        turnId: pending.turnId,
+        requestId: pending.requestId,
+        reason,
+      });
+    }
+  }
+
   /** Respond to a pending Claude `--permission-prompt-tool=stdio` control_request. */
   respondToServerRequest(id: string | number, result: Record<string, unknown>): void {
     const key = String(id);
     const entry = this.pendingControlRequests.get(key);
     if (!entry) return;
     this.pendingControlRequests.delete(key);
-    if (!entry.session.isAlive()) return;
+    if (!entry.session.isAlive()) {
+      if (!entry.session.closed && entry.session.proc.exitCode == null && entry.session.proc.signalCode == null) {
+        entry.session.closeWithError(new Error('Claude stdin closed while delivering approval response'));
+      }
+      return;
+    }
 
     const decision = typeof result.decision === 'string' ? result.decision : '';
     const hasPermissions =
@@ -1107,7 +1706,7 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
         },
       });
     } catch {
-      entry.session.close();
+      entry.session.closeWithError(new Error('Claude stdin closed while delivering approval response'));
     }
   }
 
@@ -1158,6 +1757,8 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
     const rpcId = `claude-ctl:${requestId}`;
     this.pendingControlRequests.set(rpcId, {
       session,
+      threadId: st.threadId,
+      turnId: st.activeTurnId ?? '',
       requestId,
       input,
       permissionSuggestions: suggestions,
@@ -1333,18 +1934,25 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
     }
 
     notify('turn/started', { turn: { id: turnId } });
+    let completedEmitted = false;
     setImmediate(async () => {
       let error: { message: string } | undefined;
       try {
         if (!st.interrupted) await this.runTurn(st, turnId, prompt, output, opts.images);
       } catch (err) {
-        if (!st.interrupted) error = { message: err instanceof Error ? err.message : String(err) };
+        if (!st.interrupted) {
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const alreadyClassified = /^Claude\b/i.test(rawMsg);
+          error = { message: alreadyClassified ? rawMsg : classifyClaudeError({ cause: err }) };
+        }
       }
+      if (completedEmitted) return;
+      completedEmitted = true;
       const status = st.interrupted ? 'interrupted' : error ? 'failed' : 'completed';
       if (output.turnUsage) st.committedUsage = addUsage(st.committedUsage ?? EMPTY_USAGE, output.turnUsage);
       if (output.lastContextUsed > 0) st.lastContextUsed = output.lastContextUsed;
       if (output.contextWindow != null && output.contextWindow > 0) st.contextWindow = output.contextWindow;
-      st.activeTurnId = null;
+      if (st.activeTurnId === turnId) st.activeTurnId = null;
       output.flushThought();
       const finalText = output.finalText.trim();
       if (finalText) {
@@ -1492,7 +2100,12 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
       key,
       st,
       this.persistentIdleTimeoutMs,
+      this.maxLineBytes,
+      this.stdoutCloseGraceMs,
+      this.onWarning,
       (sess, ev) => this.handleControlRequest(st, sess, ev),
+      (sess) => this.clearPendingControlRequests((p) => p.session === sess, 'turn completed'),
+      (sess, reason) => this.clearPendingControlRequests((p) => p.session === sess, reason),
     );
     st.persistentSession = session;
     st.activeProc = proc;
@@ -1535,54 +2148,138 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
 
     return new Promise((resolve, reject) => {
       let settled = false;
-      let stderr = '';
-      const lines = createInterface({ input: proc.stdout! });
+      const stderrBuf = new BoundedStderrBuffer();
+      let warningCount = 0;
+      let reader: NdjsonLineReader | null = null;
+      let stdoutCloseTimer: NodeJS.Timeout | null = null;
+      let stopProcessEnd: (() => void) | null = null;
+
+      const warn = (msg: string) => {
+        if (warningCount < MAX_WARNINGS_PER_STREAM) {
+          warningCount += 1;
+          this.onWarning(msg);
+        } else if (warningCount === MAX_WARNINGS_PER_STREAM) {
+          warningCount += 1;
+          this.onWarning('further NDJSON stream warnings suppressed for this turn');
+        }
+      };
+
       const finish = (error?: Error) => {
         if (settled) return;
         settled = true;
-        lines.close();
-        st.activeProc = null;
+        if (stdoutCloseTimer) {
+          clearTimeout(stdoutCloseTimer);
+          stdoutCloseTimer = null;
+        }
+        stopProcessEnd?.();
+        stopProcessEnd = null;
+        reader?.close();
+        if (st.activeProc === proc) st.activeProc = null;
         st.cancel = undefined;
         terminateProcessTree(proc);
-        if (error) reject(error);
+        if (error && !st.interrupted) reject(error);
         else resolve();
       };
 
-      proc.once('error', finish);
-      proc.stdin?.on('error', finish);
-      lines.on('error', finish);
-      proc.stderr?.on('data', (chunk) => {
-        stderr = (stderr + chunk).slice(-4096);
+      proc.once('error', (err) => finish(new Error(classifyClaudeError({ cause: err, stderr: stderrBuf.flush() }))));
+      proc.stdin?.on('error', (err) => {
+        if (settled || st.interrupted) return;
+        finish(new Error(classifyClaudeError({ cause: err, stderr: stderrBuf.flush(), reason: 'stdin error' })));
       });
-      onProcessEnd(proc, (code, signal) => {
+      proc.stderr?.on('error', () => {});
+      proc.stderr?.on('data', (chunk: Buffer | string) => {
+        stderrBuf.push(chunk);
+      });
+      proc.stderr?.once('end', () => {
+        stderrBuf.flush();
+      });
+
+      stopProcessEnd = onProcessEnd(proc, (code, signal) => {
         if (settled) return;
-        if (code === 0 && !output.streamError) finish();
-        else {
+        reader?.flush();
+        const stderrText = stderrBuf.flush();
+        if (st.interrupted) {
+          finish();
+          return;
+        }
+        if (code === 0 && !signal && !output.streamError) {
+          finish();
+        } else {
           finish(
-            new Error(output.streamError || stderr.trim() || `claude exited unexpectedly (${signal ?? code})`),
+            new Error(
+              classifyClaudeError({
+                streamError: output.streamError,
+                stderr: stderrText,
+                exitCode: code,
+                signal,
+              }),
+            ),
           );
         }
       });
 
       st.cancel = () => finish();
 
-      lines.on('line', (line) => {
-        if (settled || st.interrupted) return;
-        const event = parseLine(line);
-        const sid = event.session_id ?? event.sessionId;
-        if (typeof sid === 'string' && sid) {
-          st.sessionId = sid;
-          if (wasForking) st.forkOnNextTurn = false;
-        }
-        output.update(event);
+      if (!proc.stdout) {
+        finish(new Error('Claude process stdout unavailable'));
+        return;
+      }
+
+      reader = new NdjsonLineReader(proc.stdout, {
+        maxLineBytes: this.maxLineBytes,
+        onLine: (line) => {
+          if (settled || st.interrupted) return;
+          const event = parseNdjsonLine(line, (bad) => warn(`ignored malformed NDJSON line: ${sanitizeBoundedExcerpt(bad, 160)}`));
+          if (!event) return;
+          const sid = event.session_id ?? event.sessionId;
+          if (typeof sid === 'string' && sid) {
+            st.sessionId = sid;
+            if (wasForking) st.forkOnNextTurn = false;
+          }
+          output.update(event);
+        },
+        onOversizedLine: (droppedBytes, limit) => {
+          warn(`dropped oversized NDJSON stdout line (${droppedBytes} bytes > ${limit} byte cap)`);
+        },
+        onError: (err) => {
+          finish(new Error(classifyClaudeError({ cause: err, stderr: stderrBuf.flush(), reason: 'stdout read error' })));
+        },
+        onEnd: () => {
+          if (settled) return;
+          const graceMs = Math.max(10, this.stdoutCloseGraceMs);
+          stdoutCloseTimer = setTimeout(() => {
+            stdoutCloseTimer = null;
+            if (settled) return;
+            finish(
+              new Error(
+                classifyClaudeError({
+                  streamError: output.streamError,
+                  stderr: stderrBuf.flush(),
+                  reason: 'stdout closed unexpectedly before process exit',
+                }),
+              ),
+            );
+          }, graceMs);
+          stdoutCloseTimer.unref?.();
+        },
       });
 
       try {
+        if (!isStdinWritable(proc.stdin)) {
+          finish(new Error(classifyClaudeError({ stderr: stderrBuf.flush(), reason: 'stdin closed before prompt write' })));
+          return;
+        }
         const msg = buildStreamUserMessage(prompt, images);
-        proc.stdin?.write(JSON.stringify(msg) + '\n');
-        proc.stdin?.end();
+        proc.stdin!.write(JSON.stringify(msg) + '\n', (err) => {
+          if (err && !settled && !st.interrupted) {
+            finish(new Error(classifyClaudeError({ cause: err, stderr: stderrBuf.flush(), reason: 'stdin write failed' })));
+          }
+        });
+        if (isStdinWritable(proc.stdin)) {
+          proc.stdin!.end();
+        }
       } catch (err) {
-        finish(err instanceof Error ? err : new Error(String(err)));
+        finish(new Error(classifyClaudeError({ cause: err, stderr: stderrBuf.flush(), reason: 'stdin write failed' })));
       }
     });
   }
@@ -1635,18 +2332,20 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
   async unsubscribeThread(threadId: string) {
     const st = this.threads.get(threadId);
     if (!st) return;
+    const session = st.persistentSession;
     if (st.activeTurnId) await this.interruptTurn(threadId, st.activeTurnId);
-    st.persistentSession?.close();
-    for (const [k, pending] of this.pendingControlRequests.entries()) {
-      if (pending.session === st.persistentSession) this.pendingControlRequests.delete(k);
-    }
+    session?.close();
+    this.clearPendingControlRequests(
+      (pending) => pending.threadId === threadId || (session != null && pending.session === session),
+      'thread unsubscribed',
+    );
     this.threads.delete(threadId);
     this.removeConfig(st);
   }
 
   async shutdown() {
     this.started = false;
-    this.pendingControlRequests.clear();
     await Promise.all([...this.threads.keys()].map((id) => this.unsubscribeThread(id)));
+    this.clearPendingControlRequests(() => true, 'client shutdown');
   }
 }
