@@ -5,6 +5,7 @@
  *
  * Usage:
  *   cc-lease status [--json]
+ *   cc-lease doctor [--json]
  *   cc-lease route <project> [light|heavy-cpu|heavy-gpu|auto] [--json]
  *   cc-lease acquire <pool> --project <id> [--holder <name>] [--tool <name>] [--ttl <sec>] [--wait <sec>]
  *   cc-lease release <leaseId|holder>
@@ -18,6 +19,11 @@ import {
   type ComputeProfile,
   type LeasePoolName,
 } from './compute-store.js';
+import {
+  buildComputeDoctorReport,
+  formatBurnSummaryLine,
+  formatComputeDoctorReport,
+} from './compute-analytics.js';
 
 function usage(): never {
   console.error(
@@ -25,6 +31,7 @@ function usage(): never {
       'cc-lease — Global Compute Broker (Antigravity + T3 Code + Codex Desktop)',
       'Usage:',
       '  cc-lease status [--json]',
+      '  cc-lease doctor [--json]',
       '  cc-lease route <project> [light|heavy-cpu|heavy-gpu|auto] [--json]',
       `  cc-lease acquire <pool> --project <id> [--holder <name>] [--tool <name>] [--ttl 1800] [--wait 0]`,
       '  cc-lease release <leaseId|holder>',
@@ -164,6 +171,9 @@ async function main() {
     console.log(
       `Cloud Budget (${cl.monthlyMonthKey}): USD ${cl.monthlySpendUsd.toFixed(2)} / USD ${snap.config.cloudBudget.monthlyCapUsd} (hard stop ef. $${bg.effectiveMonthlyHardStopUsd.toFixed(2)}, credits-only)${promoPart} | VPS: ${cl.vps.paused ? `paused (${cl.vps.pauseReason})` : 'ready'}`,
     );
+    if (snap.analytics.activeHourlyBurnUsd > 0 || bg.promoEnabled) {
+      console.log(`Burn/Runway: ${formatBurnSummaryLine(snap.analytics)}`);
+    }
     console.log('Global Pools:');
     for (const pool of ALL_LEASE_POOLS) {
       const p = snap.poolStatus[pool];
@@ -182,6 +192,17 @@ async function main() {
         );
       }
     }
+    return;
+  }
+
+  if (sub === 'doctor') {
+    const snap = store.getSnapshot();
+    const report = buildComputeDoctorReport(snap);
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(formatComputeDoctorReport(report));
     return;
   }
 
