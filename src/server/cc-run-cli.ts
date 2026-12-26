@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { configuredDataDir, defaultDataDir } from './data-paths.js';
 import {
   ComputeStore,
+  isVpsCompatibleCommand,
   type ComputeConfig,
   type ComputeProfile,
   type ComputeTarget,
@@ -55,6 +56,7 @@ export interface CcRunExecutionPlan {
   bin: string;
   args: string[];
   cwd: string;
+  env?: Record<string, string>;
   cgroup: {
     enabled: boolean;
     cpuQuotaPct: number;
@@ -160,6 +162,11 @@ export function buildExecutionPlan(opts: {
   }
 
   if (target === 'vps') {
+    if (!isVpsCompatibleCommand(parsed.shellCommand)) {
+      warnings.push(
+        'Carbon VPS solo incluye Node, Go y Python (sin .NET ni Godot); verificá si este comando necesita gcp-cpu o local.',
+      );
+    }
     return {
       project: parsed.project,
       profile: parsed.profile,
@@ -170,6 +177,7 @@ export function buildExecutionPlan(opts: {
       bin: remoteRunBin,
       args: ['--vps', ...traerFlags, parsed.repo, parsed.shellCommand],
       cwd: parsed.repo,
+      env: { SIN_GOOGLE: '1' },
       cgroup: null,
       warnings,
       reason: recommendation.reason,
@@ -375,33 +383,79 @@ async function acquireWithWait(
     command: string;
     ttlSeconds: number;
     waitSeconds: number;
+    spilloverPool?: LeasePoolName;
   },
 ) {
   const deadline = Date.now() + Math.max(0, opts.waitSeconds) * 1000;
   let notified = false;
-  while (true) {
-    const res = store.acquireLease(opts);
-    if (res.acquired && res.lease) return res;
-    if (
-      Date.now() >= deadline ||
-      res.reason?.includes('Tope cloud') ||
-      res.reason?.includes('Créditos promocionales') ||
-      res.reason?.includes('pausado') ||
-      res.reason?.includes('no tiene habilitado')
-    ) {
-      return res;
+  let waiterId: string | null = null;
+  const clearWaiter = () => {
+    if (waiterId) {
+      try {
+        store.unregisterWaiter(waiterId);
+      } catch {
+        // ignore
+      }
+      waiterId = null;
     }
-    if (!notified) {
-      console.error(`cc-run: esperando slot en ${opts.pool} (${res.reason ?? 'ocupado'})...`);
-      notified = true;
+  };
+  process.once('exit', clearWaiter);
+  try {
+    while (true) {
+      const res = store.acquireLease(opts);
+      if (res.acquired && res.lease) return { ...res, spilledToPool: undefined as LeasePoolName | undefined };
+      if (opts.spilloverPool && opts.spilloverPool !== opts.pool) {
+        const spill = store.acquireLease({ ...opts, pool: opts.spilloverPool });
+        if (spill.acquired && spill.lease) {
+          console.error(
+            `cc-run: ${opts.pool} ocupado (${res.reason ?? 'lleno'}) — desbordando automático a ${opts.spilloverPool}...`,
+          );
+          return { ...spill, spilledToPool: opts.spilloverPool };
+        }
+      }
+      if (
+        Date.now() >= deadline ||
+        res.reason?.includes('Tope cloud') ||
+        res.reason?.includes('Créditos promocionales') ||
+        res.reason?.includes('pausado') ||
+        res.reason?.includes('no tiene habilitado')
+      ) {
+        return { ...res, spilledToPool: undefined as LeasePoolName | undefined };
+      }
+      if (!waiterId) {
+        try {
+          waiterId = store.registerWaiter({
+            pool: opts.pool,
+            project: opts.project,
+            holder: opts.holder,
+            tool: opts.tool,
+            pid: opts.pid,
+            command: opts.command,
+            waitSeconds: opts.waitSeconds,
+          }).id;
+        } catch {
+          // ignore
+        }
+      }
+      if (!notified) {
+        console.error(`cc-run: esperando slot en ${opts.pool} (${res.reason ?? 'ocupado'})...`);
+        notified = true;
+      }
+      await new Promise((r) => setTimeout(r, 1500));
     }
-    await new Promise((r) => setTimeout(r, 1500));
+  } finally {
+    process.off('exit', clearWaiter);
+    clearWaiter();
   }
 }
 
-function runSpawned(bin: string, args: string[], cwd: string): Promise<number> {
+function runSpawned(bin: string, args: string[], cwd: string, envOverlay?: Record<string, string>): Promise<number> {
   return new Promise((done) => {
-    const child = spawn(bin, args, { cwd, stdio: 'inherit' });
+    const child = spawn(bin, args, {
+      cwd,
+      stdio: 'inherit',
+      env: envOverlay ? { ...process.env, ...envOverlay } : process.env,
+    });
     const onSig = (sig: NodeJS.Signals) => {
       try {
         child.kill(sig);
@@ -431,8 +485,15 @@ async function main() {
   const parsed = parseCcRunArgs(process.argv.slice(2));
   const store = new ComputeStore(configuredDataDir() ?? defaultDataDir());
   const config = store.getConfig();
-  const recommendation = store.recommendRoute(parsed.project, parsed.profile);
+  const recommendation = store.recommendRoute(parsed.project, parsed.profile, { command: parsed.shellCommand });
   const plan = buildExecutionPlan({ parsed, recommendation, config });
+  const proj = config.projects.find((p) => p.id === parsed.project);
+  const canSpillGcpToVps =
+    !parsed.forceTarget &&
+    plan.target === 'gcp-cpu' &&
+    (!proj || proj.allowVps) &&
+    isVpsCompatibleCommand(parsed.shellCommand) &&
+    !store.getSnapshot().cloud.vps.paused;
 
   if (parsed.dryRun) {
     if (parsed.asJson) {
@@ -453,7 +514,7 @@ async function main() {
 
   for (const w of plan.warnings) console.error(`cc-run warning: ${w}`);
 
-  const executePlan = async (execPlan: CcRunExecutionPlan): Promise<number> => {
+  const executePlan = async (execPlan: CcRunExecutionPlan, spilloverPool?: LeasePoolName): Promise<number> => {
     const leaseRes = await acquireWithWait(store, {
       pool: execPlan.pool,
       project: execPlan.project,
@@ -463,11 +524,22 @@ async function main() {
       command: `${execPlan.target}: ${parsed.shellCommand.slice(0, 120)}`,
       ttlSeconds: parsed.ttlSeconds,
       waitSeconds: parsed.waitSeconds,
+      spilloverPool,
     });
     if (!leaseRes.acquired || !leaseRes.lease) {
       console.error(`cc-run: no se pudo adquirir lease en ${execPlan.pool}: ${leaseRes.reason}`);
       return 75;
     }
+    const activePlan =
+      leaseRes.spilledToPool === 'vps'
+        ? buildExecutionPlan({
+            parsed,
+            recommendation,
+            config,
+            targetOverride: 'vps',
+            poolOverride: 'vps',
+          })
+        : execPlan;
     const leaseId = leaseRes.lease.id;
     const release = () => {
       try {
@@ -478,14 +550,14 @@ async function main() {
     };
     process.once('exit', release);
     try {
-      return await runSpawned(execPlan.bin, execPlan.args, execPlan.cwd);
+      return await runSpawned(activePlan.bin, activePlan.args, activePlan.cwd, activePlan.env);
     } finally {
       process.off('exit', release);
       release();
     }
   };
 
-  let code = await executePlan(plan);
+  let code = await executePlan(plan, canSpillGcpToVps ? 'vps' : undefined);
 
   // Safe local fallback if cloud returned exit 75 (unavailable/busy) and workload is non-GPU (or explicit fallback requested)
   if (

@@ -78,23 +78,55 @@ async function acquireWithWait(
 ) {
   const deadline = Date.now() + Math.max(0, opts.waitSeconds) * 1000;
   let notified = false;
-  while (true) {
-    const res = store.acquireLease(opts);
-    if (res.acquired && res.lease) return res;
-    if (
-      Date.now() >= deadline ||
-      res.reason?.includes('Tope cloud') ||
-      res.reason?.includes('Créditos promocionales') ||
-      res.reason?.includes('pausado') ||
-      res.reason?.includes('no tiene habilitado')
-    ) {
-      return res;
+  let waiterId: string | null = null;
+  const clearWaiter = () => {
+    if (waiterId) {
+      try {
+        store.unregisterWaiter(waiterId);
+      } catch {
+        // ignore
+      }
+      waiterId = null;
     }
-    if (!notified) {
-      console.error(`cc-lease: waiting for ${opts.pool} (${res.reason ?? 'busy'})...`);
-      notified = true;
+  };
+  process.once('exit', clearWaiter);
+  try {
+    while (true) {
+      const res = store.acquireLease(opts);
+      if (res.acquired && res.lease) return res;
+      if (
+        Date.now() >= deadline ||
+        res.reason?.includes('Tope cloud') ||
+        res.reason?.includes('Créditos promocionales') ||
+        res.reason?.includes('pausado') ||
+        res.reason?.includes('no tiene habilitado')
+      ) {
+        return res;
+      }
+      if (!waiterId) {
+        try {
+          waiterId = store.registerWaiter({
+            pool: opts.pool,
+            project: opts.project,
+            holder: opts.holder,
+            tool: opts.tool,
+            pid: opts.pid ?? process.pid,
+            command: opts.command,
+            waitSeconds: opts.waitSeconds,
+          }).id;
+        } catch {
+          // ignore
+        }
+      }
+      if (!notified) {
+        console.error(`cc-lease: waiting for ${opts.pool} (${res.reason ?? 'busy'})...`);
+        notified = true;
+      }
+      await new Promise((r) => setTimeout(r, 1500));
     }
-    await new Promise((r) => setTimeout(r, 1500));
+  } finally {
+    process.off('exit', clearWaiter);
+    clearWaiter();
   }
 }
 
@@ -135,7 +167,20 @@ async function main() {
     console.log('Global Pools:');
     for (const pool of ALL_LEASE_POOLS) {
       const p = snap.poolStatus[pool];
-      console.log(`  ${pool.padEnd(14)} ${p.used}/${p.capacity}${p.holders.length ? ` — ${p.holders.join(', ')}` : ''}`);
+      const pinDetail =
+        pool === 'gcp-cpu'
+          ? ` [0-9: ${snap.gcpCpuPins['0-9'].used}/${snap.gcpCpuPins['0-9'].capacity}${snap.gcpCpuPins['0-9'].queued ? `+q${snap.gcpCpuPins['0-9'].queued}` : ''} · 10-15: ${snap.gcpCpuPins['10-15'].used}/${snap.gcpCpuPins['10-15'].capacity}${snap.gcpCpuPins['10-15'].queued ? `+q${snap.gcpCpuPins['10-15'].queued}` : ''}]`
+          : '';
+      const qDetail = p.queued > 0 && pool !== 'gcp-cpu' ? ` [cola: ${p.queued}]` : '';
+      console.log(`  ${pool.padEnd(14)} ${p.used}/${p.capacity}${pinDetail}${qDetail}${p.holders.length ? ` — ${p.holders.join(', ')}` : ''}`);
+    }
+    if (snap.waiters.length > 0) {
+      console.log(`Waiting Queue (${snap.waiters.length}):`);
+      for (const w of snap.waiters) {
+        console.log(
+          `  ${w.pool}${w.pinGroup ? `(${w.pinGroup})` : ''}  ${w.project}/${w.holder} (${w.tool})${w.command ? ` — ${w.command}` : ''}`,
+        );
+      }
     }
     return;
   }

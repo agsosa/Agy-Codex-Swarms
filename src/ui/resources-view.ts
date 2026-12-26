@@ -73,7 +73,7 @@ const POOL_LABELS: Record<LeasePoolName, string> = {
   'local-build': 'PC Builds/Tests',
   'local-browser': 'PC Browser/QA',
   'local-gpu': 'PC GPU (GTX 1060)',
-  'gcp-cpu': 'GCP CPU (10+)',
+  'gcp-cpu': 'GCP CPU (0-9 · 10-15)',
   'gcp-gpu': 'GCP GPU (L4)',
   vps: 'Carbon VPS',
 };
@@ -123,18 +123,55 @@ export function renderResourcesTabHtml(s: ResourcesViewState): string {
   const poolsHtml = (Object.keys(POOL_LABELS) as LeasePoolName[])
     .map((pool) => {
       const st = snap.poolStatus[pool];
-      const busy = st.used >= st.capacity;
+      const pin0 = pool === 'gcp-cpu' ? snap.gcpCpuPins?.['0-9'] : null;
+      const pin10 = pool === 'gcp-cpu' ? snap.gcpCpuPins?.['10-15'] : null;
+      const busy =
+        pool === 'gcp-cpu' && pin0 && pin10
+          ? pin0.used >= pin0.capacity && pin10.used >= pin10.capacity
+          : st.used >= st.capacity;
+      const pinLine =
+        pin0 && pin10
+          ? `<div class="text-xs mono muted" style="margin-top:2px;">0–9: ${pin0.used}/${pin0.capacity}${pin0.queued ? ` (+${pin0.queued} cola)` : ''} · 10–15: ${pin10.used}/${pin10.capacity}${pin10.queued ? ` (+${pin10.queued} cola)` : ''}</div>`
+          : '';
+      const qBadge =
+        st.queued > 0
+          ? `<span class="mono text-xs pf-badge pf-badge-warn" style="margin-left:4px;">cola ${st.queued}</span>`
+          : '';
       return `
         <div class="res-pool-chip${busy ? ' is-full' : ''}">
           <div class="res-pool-head">
             <strong class="text-xs">${esc(POOL_LABELS[pool])}</strong>
-            <span class="mono text-xs pf-badge ${busy ? 'pf-badge-warn' : st.used > 0 ? 'pf-badge-info' : 'pf-badge-muted'}">${st.used}/${st.capacity}</span>
+            <span>
+              <span class="mono text-xs pf-badge ${busy ? 'pf-badge-warn' : st.used > 0 ? 'pf-badge-info' : 'pf-badge-muted'}">${st.used}/${st.capacity}</span>${qBadge}
+            </span>
           </div>
+          ${pinLine}
           <div class="text-xs muted mono">${st.holders.length > 0 ? esc(st.holders.join(' · ')) : 'libre'}</div>
         </div>
       `;
     })
     .join('');
+
+  const waitersHtml =
+    snap.waiters && snap.waiters.length > 0
+      ? `<div class="res-lease-list" style="margin-top:8px;">
+          ${snap.waiters
+            .map(
+              (w) => `
+              <div class="res-lease-row">
+                <div class="text-xs">
+                  <span class="pf-badge pf-badge-warn mono">COLA · ${esc(w.pool)}${w.pinGroup ? ` (${esc(w.pinGroup)})` : ''}</span>
+                  <strong style="margin-left:5px;">${esc(w.project)}</strong> · <span class="mono">${esc(w.holder)}</span>
+                  <span class="pill" style="margin-left:4px;">${esc(w.tool)}</span>
+                  ${w.command ? `<div class="mono muted" style="margin-top:2px;">${esc(w.command)}</div>` : ''}
+                </div>
+                <span class="mono text-xs muted">desde ${esc(fmtIsoShort(w.queuedAt))}</span>
+              </div>
+            `,
+            )
+            .join('')}
+        </div>`
+      : '';
 
   const activeLeasesHtml =
     snap.leases.length === 0
@@ -335,7 +372,7 @@ cc-lease status`;
           </div>
         </div>
         <div class="res-pool-grid">${poolsHtml}</div>
-        <div style="margin-top:10px;">${activeLeasesHtml}</div>
+        <div style="margin-top:10px;">${activeLeasesHtml}${waitersHtml}</div>
       </section>
 
       <!-- Per-Project Compute Allocation Matrix -->
@@ -418,6 +455,10 @@ cc-lease status`;
             <label class="set-num-item">
               <span class="text-xs"><strong>Alerta (% tope)</strong></span>
               <input class="input set-num-input mono" type="number" min="10" max="95" value="${cfg.cloudBudget.warnPct}" data-res-num="cloudBudget.warnPct" />
+            </label>
+            <label class="set-num-item">
+              <span class="text-xs"><strong>Carriles Brielu (0–9)</strong></span>
+              <input class="input set-num-input mono" type="number" min="1" max="12" value="${cfg.cloudBudget.gcpBrieluLanes}" data-res-num="cloudBudget.gcpBrieluLanes" />
             </label>
             <label class="set-num-item">
               <span class="text-xs"><strong>Carriles GCP (10+)</strong></span>

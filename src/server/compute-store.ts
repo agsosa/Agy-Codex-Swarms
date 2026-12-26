@@ -50,6 +50,8 @@ export interface CloudBudgetPolicy {
   criticalPct: number;
   /** Default shared GCP CPU pool lanes (for projects sharing cores 10+). */
   gcpSharedLanes: number;
+  /** Dedicated GCP CPU pool lanes for projects pinned to cores 0-9 (e.g. brielu). */
+  gcpBrieluLanes: number;
   /** Auto-shutdown idle window (minutes) for on-demand GPU L4. */
   gpuIdleStopMins: number;
   /** Verified remaining promotional credit balance in GCP Billing (0 = disabled). */
@@ -103,15 +105,31 @@ export interface ComputeConfig {
   updatedAt?: string;
 }
 
+export type GcpCpuPinGroup = '0-9' | '10-15';
+
 export interface GlobalComputeLease {
   id: string;
   pool: LeasePoolName;
+  pinGroup?: GcpCpuPinGroup;
   project: string;
   holder: string;
   tool: string; // e.g. 'antigravity' | 't3' | 'codex' | 'cli'
   pid: number | null;
   command?: string;
   acquiredAt: string;
+  expiresAt: string;
+}
+
+export interface GlobalComputeWaiter {
+  id: string;
+  pool: LeasePoolName;
+  pinGroup?: GcpCpuPinGroup;
+  project: string;
+  holder: string;
+  tool: string;
+  pid: number | null;
+  command?: string;
+  queuedAt: string;
   expiresAt: string;
 }
 
@@ -180,12 +198,21 @@ export interface RouteRecommendation {
   profile: ComputeProfile;
   target: Exclude<ComputeTarget, 'auto'>;
   pool: LeasePoolName;
+  pinGroup?: GcpCpuPinGroup;
   allowed: boolean;
   reason: string;
   warnings: string[];
   suggestedPrefix: string;
   poolUsed: number;
   poolCapacity: number;
+  spilledOverFrom?: Exclude<ComputeTarget, 'auto'>;
+}
+
+export interface PoolStatusSummary {
+  used: number;
+  capacity: number;
+  queued: number;
+  holders: string[];
 }
 
 export interface ComputeSnapshot {
@@ -198,7 +225,9 @@ export interface ComputeSnapshot {
   cloud: LiveCloudTelemetry;
   budgetGuard: CloudBudgetGuardStatus;
   leases: GlobalComputeLease[];
-  poolStatus: Record<LeasePoolName, { used: number; capacity: number; holders: string[] }>;
+  waiters: GlobalComputeWaiter[];
+  poolStatus: Record<LeasePoolName, PoolStatusSummary>;
+  gcpCpuPins: Record<GcpCpuPinGroup, PoolStatusSummary>;
 }
 
 export const ALL_LEASE_POOLS: LeasePoolName[] = [
@@ -227,6 +256,7 @@ export const DEFAULT_COMPUTE_CONFIG: ComputeConfig = {
     warnPct: 60,
     criticalPct: 80,
     gcpSharedLanes: 4,
+    gcpBrieluLanes: 3,
     gpuIdleStopMins: 20,
     promoCreditsRemainingUsd: 0,
     promoCreditsBaselineSpendUsd: 0,
@@ -432,6 +462,7 @@ export function normalizeComputeConfig(raw?: unknown, base: ComputeConfig = DEFA
       warnPct,
       criticalPct,
       gcpSharedLanes: clampNum(cbRaw.gcpSharedLanes, base.cloudBudget.gcpSharedLanes, 1, 16),
+      gcpBrieluLanes: clampNum(cbRaw.gcpBrieluLanes, base.cloudBudget.gcpBrieluLanes, 1, 12),
       gpuIdleStopMins: clampNum(cbRaw.gpuIdleStopMins, base.cloudBudget.gpuIdleStopMins, 5, 180),
       promoCreditsRemainingUsd: clampUsd(cbRaw.promoCreditsRemainingUsd, base.cloudBudget.promoCreditsRemainingUsd, 0, 50000),
       promoCreditsBaselineSpendUsd: clampUsd(cbRaw.promoCreditsBaselineSpendUsd, base.cloudBudget.promoCreditsBaselineSpendUsd, 0, 50000),
@@ -822,9 +853,35 @@ function isPidAlive(pid: number | null | undefined): boolean {
   }
 }
 
+export function resolveGcpPinGroup(projectId: string, cfg: ComputeConfig): GcpCpuPinGroup {
+  const normalized = projectId.trim().toLowerCase();
+  const proj = cfg.projects.find((p) => p.id === normalized);
+  const pin = proj?.gcpCpuPin?.trim() ?? '';
+  if (pin.startsWith('0-') || pin === '0' || (!proj && normalized === 'brielu')) {
+    return '0-9';
+  }
+  return '10-15';
+}
+
+/**
+ * Carbon VPS (`remote-run --vps`) only provides Node, Go, and Python (no .NET 9 or Godot).
+ * Commands that require .NET or Godot must stay on GCP CPU or local PC instead of auto-spilling to VPS.
+ */
+export function isVpsCompatibleCommand(shellCommand?: string): boolean {
+  if (!shellCommand || !shellCommand.trim()) return true;
+  if (/\b(dotnet|godot|probar\.sh|capturar-matriz\.sh|export-(?:linux|windows|macos)\.(?:sh|ps1))\b/i.test(shellCommand)) {
+    return false;
+  }
+  if (/\.(?:csproj|sln)\b/i.test(shellCommand)) {
+    return false;
+  }
+  return true;
+}
+
 export class ComputeStore {
   readonly filePath: string;
   readonly leasesPath: string;
+  readonly waitersPath: string;
   private readonly leaseLockPath: string;
   private cached: ComputeConfig;
   private lastMtimeMs = 0;
@@ -840,6 +897,7 @@ export class ComputeStore {
   ) {
     this.filePath = join(dataDir, 'compute.json');
     this.leasesPath = join(dataDir, 'leases.json');
+    this.waitersPath = join(dataDir, 'waiters.json');
     this.leaseLockPath = join(dataDir, 'leases.lock');
     this.cached = cloneDefaultConfig();
     this.reloadFromDisk();
@@ -865,6 +923,10 @@ export class ComputeStore {
     return this.cached;
   }
 
+  gcpPinCapacity(pinGroup: GcpCpuPinGroup, cfg = this.getConfig()): number {
+    return pinGroup === '0-9' ? cfg.cloudBudget.gcpBrieluLanes : cfg.cloudBudget.gcpSharedLanes;
+  }
+
   poolCapacity(pool: LeasePoolName, cfg = this.getConfig()): number {
     switch (pool) {
       case 'local-build':
@@ -874,12 +936,82 @@ export class ComputeStore {
       case 'local-gpu':
         return cfg.localPc.maxLocalGpuJobs;
       case 'gcp-cpu':
-        return cfg.cloudBudget.gcpSharedLanes;
+        return cfg.cloudBudget.gcpBrieluLanes + cfg.cloudBudget.gcpSharedLanes;
       case 'gcp-gpu':
         return 1;
       case 'vps':
         return 1;
     }
+  }
+
+  listWaiters(nowMs = Date.now()): GlobalComputeWaiter[] {
+    const raw = this.readWaitersRaw();
+    const active = raw.filter((w) => {
+      const exp = Date.parse(w.expiresAt);
+      if (Number.isFinite(exp) && exp <= nowMs) return false;
+      if (w.pid !== null && !isPidAlive(w.pid)) return false;
+      return true;
+    });
+    if (active.length !== raw.length) {
+      this.withLeaseLock(() => {
+        const latest = this.readWaitersRaw().filter((w) => {
+          const exp = Date.parse(w.expiresAt);
+          if (Number.isFinite(exp) && exp <= nowMs) return false;
+          if (w.pid !== null && !isPidAlive(w.pid)) return false;
+          return true;
+        });
+        this.writeWaitersRaw(latest);
+      });
+    }
+    return active;
+  }
+
+  registerWaiter(params: {
+    pool: LeasePoolName;
+    project: string;
+    holder: string;
+    tool?: string;
+    pid?: number | null;
+    command?: string;
+    waitSeconds?: number;
+  }): GlobalComputeWaiter {
+    const cfg = this.getConfig();
+    const pinGroup = params.pool === 'gcp-cpu' ? resolveGcpPinGroup(params.project, cfg) : undefined;
+    const ttlSec = Math.max(30, Math.min(24 * 3600, Math.round((params.waitSeconds ?? 600) + 60)));
+    return this.withLeaseLock(() => {
+      const nowMs = Date.now();
+      const active = this.readWaitersRaw().filter((w) => {
+        const exp = Date.parse(w.expiresAt);
+        if (Number.isFinite(exp) && exp <= nowMs) return false;
+        if (w.pid !== null && !isPidAlive(w.pid)) return false;
+        return true;
+      });
+      const waiter: GlobalComputeWaiter = {
+        id: `wait-${randomUUID().slice(0, 8)}`,
+        pool: params.pool,
+        ...(pinGroup ? { pinGroup } : {}),
+        project: params.project.trim() || 'general',
+        holder: params.holder.trim() || 'agent',
+        tool: params.tool?.trim() || 'antigravity',
+        pid: params.pid ?? null,
+        ...(params.command?.trim() ? { command: params.command.trim().slice(0, 160) } : {}),
+        queuedAt: new Date(nowMs).toISOString(),
+        expiresAt: new Date(nowMs + ttlSec * 1000).toISOString(),
+      };
+      active.push(waiter);
+      this.writeWaitersRaw(active);
+      return waiter;
+    });
+  }
+
+  unregisterWaiter(idOrHolder: string): { removed: boolean; count: number } {
+    return this.withLeaseLock(() => {
+      const active = this.readWaitersRaw();
+      const next = active.filter((w) => w.id !== idOrHolder && w.holder !== idOrHolder);
+      const count = active.length - next.length;
+      if (count > 0) this.writeWaitersRaw(next);
+      return { removed: count > 0, count };
+    });
   }
 
   listLeases(nowMs = Date.now()): GlobalComputeLease[] {
@@ -954,7 +1086,19 @@ export class ComputeStore {
         return true;
       });
       const inPool = active.filter((l) => l.pool === params.pool);
-      if (inPool.length >= cap) {
+      const pinGroup = params.pool === 'gcp-cpu' ? resolveGcpPinGroup(params.project, cfg) : undefined;
+      if (params.pool === 'gcp-cpu' && pinGroup) {
+        const pinCap = this.gcpPinCapacity(pinGroup, cfg);
+        const inPin = inPool.filter((l) => (l.pinGroup ?? resolveGcpPinGroup(l.project, cfg)) === pinGroup);
+        if (inPin.length >= pinCap) {
+          this.writeLeasesRaw(active);
+          return {
+            acquired: false,
+            reason: `Pool "gcp-cpu" (pin ${pinGroup}) ocupado (${inPin.length}/${pinCap}): ${inPin.map((l) => `${l.project}/${l.holder}`).join(', ')}`,
+            activeHolders: inPin.map((l) => `${l.project}/${l.holder}`),
+          };
+        }
+      } else if (inPool.length >= cap) {
         this.writeLeasesRaw(active);
         return {
           acquired: false,
@@ -965,6 +1109,7 @@ export class ComputeStore {
       const lease: GlobalComputeLease = {
         id: `lease-${randomUUID().slice(0, 8)}`,
         pool: params.pool,
+        ...(pinGroup ? { pinGroup } : {}),
         project: params.project.trim() || 'general',
         holder: params.holder.trim() || 'agent',
         tool: params.tool?.trim() || 'antigravity',
@@ -993,18 +1138,31 @@ export class ComputeStore {
     });
   }
 
-  recommendRoute(projectId: string, profile: ComputeProfile = 'auto'): RouteRecommendation {
+  recommendRoute(
+    projectId: string,
+    profile: ComputeProfile = 'auto',
+    opts?: { command?: string },
+  ): RouteRecommendation {
     const cfg = this.getConfig();
     const localPc = readLiveLocalPcTelemetry(cfg.localPc);
     const cloud = readLiveCloudTelemetry(this.telemetryOpts);
     const leases = this.listLeases();
     const proj = cfg.projects.find((p) => p.id === projectId);
+    const pinGroup = resolveGcpPinGroup(projectId, cfg);
     const warnings: string[] = [];
 
-    const poolUsage = (pool: LeasePoolName) => ({
-      used: leases.filter((l) => l.pool === pool).length,
-      cap: this.poolCapacity(pool, cfg),
-    });
+    const poolUsage = (pool: LeasePoolName) => {
+      if (pool === 'gcp-cpu') {
+        const used = leases.filter(
+          (l) => l.pool === 'gcp-cpu' && (l.pinGroup ?? resolveGcpPinGroup(l.project, cfg)) === pinGroup,
+        ).length;
+        return { used, cap: this.gcpPinCapacity(pinGroup, cfg) };
+      }
+      return {
+        used: leases.filter((l) => l.pool === pool).length,
+        cap: this.poolCapacity(pool, cfg),
+      };
+    };
 
     const budgetGuard = evaluateCloudBudgetGuard(cloud, cfg.cloudBudget);
     const budgetRatioPct =
@@ -1095,13 +1253,37 @@ export class ComputeStore {
     if (profile === 'light') {
       if (localPc.pressure === 'saturated' && !cloudClosedForProject && !budgetBlocked && cloud.gcpCpu.status === 'up') {
         const u = poolUsage('gcp-cpu');
+        const canSpillVps =
+          u.used >= u.cap &&
+          (!proj || proj.allowVps) &&
+          !cloud.vps.paused &&
+          isVpsCompatibleCommand(opts?.command);
+        if (canSpillVps) {
+          const uVps = poolUsage('vps');
+          if (uVps.used < uVps.cap) {
+            return {
+              project: projectId,
+              profile,
+              target: 'vps',
+              pool: 'vps',
+              allowed: true,
+              spilledOverFrom: 'gcp-cpu',
+              reason: `Auto-spillover a Carbon VPS: PC saturada y gcp-cpu (pin ${pinGroup}) lleno (${u.used}/${u.cap}), VPS libre (${uVps.used}/${uVps.cap}).`,
+              warnings,
+              suggestedPrefix: prefixFor('vps', 'vps'),
+              poolUsed: uVps.used,
+              poolCapacity: uVps.cap,
+            };
+          }
+        }
         return {
           project: projectId,
           profile,
           target: 'gcp-cpu',
           pool: 'gcp-cpu',
+          pinGroup,
           allowed: u.used < u.cap,
-          reason: `PC local saturada (${localPc.pressureReasons.join(', ')}) y VM CPU ya encendida — derivar a gcp-cpu.`,
+          reason: `PC local saturada (${localPc.pressureReasons.join(', ')}) y VM CPU ya encendida — derivar a gcp-cpu (pin ${pinGroup}).`,
           warnings,
           suggestedPrefix: prefixFor('gcp-cpu', 'gcp-cpu'),
           poolUsed: u.used,
@@ -1131,13 +1313,37 @@ export class ComputeStore {
 
     if (wantsCloudFirst && !cloudClosedForProject && !budgetBlocked) {
       const u = poolUsage('gcp-cpu');
+      const canSpillVps =
+        u.used >= u.cap &&
+        (!proj || proj.allowVps) &&
+        !cloud.vps.paused &&
+        isVpsCompatibleCommand(opts?.command);
+      if (canSpillVps) {
+        const uVps = poolUsage('vps');
+        if (uVps.used < uVps.cap) {
+          return {
+            project: projectId,
+            profile,
+            target: 'vps',
+            pool: 'vps',
+            allowed: true,
+            spilledOverFrom: 'gcp-cpu',
+            reason: `Auto-spillover a Carbon VPS: gcp-cpu (pin ${pinGroup}) lleno (${u.used}/${u.cap}) y VPS libre (${uVps.used}/${uVps.cap}).`,
+            warnings,
+            suggestedPrefix: prefixFor('vps', 'vps'),
+            poolUsed: uVps.used,
+            poolCapacity: uVps.cap,
+          };
+        }
+      }
       return {
         project: projectId,
         profile,
         target: 'gcp-cpu',
         pool: 'gcp-cpu',
+        pinGroup,
         allowed: u.used < u.cap,
-        reason: `Prioridad Google Cloud CPU (${cloud.gcpCpu.status}, ${cloud.gcpCpu.vcpu ?? 16} vCPU, pin ${proj?.gcpCpuPin ?? '10-15'}, gasto mes USD ${cloud.monthlySpendUsd}/${cfg.cloudBudget.monthlyCapUsd}).`,
+        reason: `Prioridad Google Cloud CPU (${cloud.gcpCpu.status}, ${cloud.gcpCpu.vcpu ?? 16} vCPU, pin ${pinGroup}, ${u.used}/${u.cap} carriles, gasto mes USD ${cloud.monthlySpendUsd}/${cfg.cloudBudget.monthlyCapUsd}).`,
         warnings,
         suggestedPrefix: prefixFor('gcp-cpu', 'gcp-cpu'),
         poolUsed: u.used,
@@ -1182,13 +1388,31 @@ export class ComputeStore {
     const cloud = readLiveCloudTelemetry(this.telemetryOpts);
     const budgetGuard = evaluateCloudBudgetGuard(cloud, config.cloudBudget);
     const leases = this.listLeases();
+    const waiters = this.listWaiters();
     const poolStatus = {} as ComputeSnapshot['poolStatus'];
     for (const pool of ALL_LEASE_POOLS) {
       const active = leases.filter((l) => l.pool === pool);
+      const queued = waiters.filter((w) => w.pool === pool).length;
       poolStatus[pool] = {
         used: active.length,
         capacity: this.poolCapacity(pool, config),
+        queued,
         holders: active.map((l) => `${l.project}/${l.holder} (${l.tool})`),
+      };
+    }
+    const gcpCpuPins = {} as ComputeSnapshot['gcpCpuPins'];
+    for (const pin of ['0-9', '10-15'] as GcpCpuPinGroup[]) {
+      const activePin = leases.filter(
+        (l) => l.pool === 'gcp-cpu' && (l.pinGroup ?? resolveGcpPinGroup(l.project, config)) === pin,
+      );
+      const queuedPin = waiters.filter(
+        (w) => w.pool === 'gcp-cpu' && (w.pinGroup ?? resolveGcpPinGroup(w.project, config)) === pin,
+      ).length;
+      gcpCpuPins[pin] = {
+        used: activePin.length,
+        capacity: this.gcpPinCapacity(pin, config),
+        queued: queuedPin,
+        holders: activePin.map((l) => `${l.project}/${l.holder} (${l.tool})`),
       };
     }
     return {
@@ -1201,7 +1425,9 @@ export class ComputeStore {
       cloud,
       budgetGuard,
       leases,
+      waiters,
       poolStatus,
+      gcpCpuPins,
     };
   }
 
@@ -1259,6 +1485,23 @@ export class ComputeStore {
     const tmp = atomicTempPath(this.leasesPath);
     writeFileSync(tmp, JSON.stringify(leases, null, 2) + '\n', 'utf8');
     renameSync(tmp, this.leasesPath);
+  }
+
+  private readWaitersRaw(): GlobalComputeWaiter[] {
+    try {
+      if (!existsSync(this.waitersPath)) return [];
+      const parsed = JSON.parse(readFileSync(this.waitersPath, 'utf8'));
+      return Array.isArray(parsed) ? (parsed as GlobalComputeWaiter[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writeWaitersRaw(waiters: GlobalComputeWaiter[]): void {
+    mkdirSync(dirname(this.waitersPath), { recursive: true });
+    const tmp = atomicTempPath(this.waitersPath);
+    writeFileSync(tmp, JSON.stringify(waiters, null, 2) + '\n', 'utf8');
+    renameSync(tmp, this.waitersPath);
   }
 
   private withLeaseLock<T>(fn: () => T): T {

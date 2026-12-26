@@ -20,8 +20,14 @@ import {
 } from '../src/server/quota-policy.js';
 import { loadOrSyncPortfolio } from '../src/server/portfolio-sync.js';
 import { PolicyStore } from '../src/server/policy-store.js';
-import { ComputeStore, evaluateCloudBudgetGuard } from '../src/server/compute-store.js';
+import {
+  ComputeStore,
+  evaluateCloudBudgetGuard,
+  isVpsCompatibleCommand,
+  resolveGcpPinGroup,
+} from '../src/server/compute-store.js';
 import { buildExecutionPlan, parseCcRunArgs } from '../src/server/cc-run-cli.js';
+import { createInitialResourcesState, renderResourcesTabHtml } from '../src/ui/resources-view.js';
 import { SwarmOrchestrator } from '../src/server/orchestrator.js';
 import { QuotaTracker } from '../src/server/quota-tracker.js';
 import {
@@ -1231,6 +1237,138 @@ test('cc-run parses both `--` and `<repo> <cmd>` syntax and builds bounded local
     assert.deepEqual(fallbackPlan.args, ['-n', '10', 'npm', 'test']);
     assert.equal(fallbackPlan.cgroup?.enabled, false);
     assert.ok(fallbackPlan.warnings.some((w) => w.includes('nice -n 10')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ComputeStore isolates gcp-cpu leases by CPU pin (0-9 vs 10-15), auto-spills VPS-compatible jobs, tracks waiters, and sets SIN_GOOGLE=1 for VPS', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-compute-pins-'));
+  const gcpDir = join(dir, 'gcp');
+  const rrDir = join(dir, 'rr');
+  mkdirSync(join(gcpDir, 'placa'), { recursive: true });
+  mkdirSync(join(gcpDir, 'use'), { recursive: true });
+  mkdirSync(rrDir, { recursive: true });
+  writeFileSync(join(gcpDir, 'state'), '26/12 17:30 up, used by brielu, USD 51.00 this month\n');
+  writeFileSync(join(gcpDir, 'size'), '16\n');
+  writeFileSync(join(gcpDir, 'zone'), 'us-central1-a\n');
+  writeFileSync(join(gcpDir, 'rate'), '0.35\n');
+  try {
+    const store = new ComputeStore(join(dir, 'data'), {
+      gcpDir,
+      remoteRunCacheDir: rrDir,
+      brieluCacheDir: join(dir, 'brielu'),
+      a3dQueueDir: join(dir, 'a3d'),
+    });
+
+    const cfg = store.getConfig();
+    assert.equal(resolveGcpPinGroup('brielu', cfg), '0-9');
+    assert.equal(resolveGcpPinGroup('bay9', cfg), '10-15');
+    assert.equal(resolveGcpPinGroup('mmorpg-assets-3d', cfg), '10-15');
+    assert.equal(isVpsCompatibleCommand('npm test'), true);
+    assert.equal(isVpsCompatibleCommand('go test ./...'), true);
+    assert.equal(isVpsCompatibleCommand('python3 scripts/check-audio-assets.py'), true);
+    assert.equal(isVpsCompatibleCommand('dotnet test Bay9.sln'), false);
+    assert.equal(isVpsCompatibleCommand('cd productos/bay9 && bash scripts/probar.sh'), false);
+
+    // Fill pin 0-9 (brielu, cap = 3)
+    for (let i = 1; i <= 3; i++) {
+      const r = store.acquireLease({ pool: 'gcp-cpu', project: 'brielu', holder: `remoto-${i}`, tool: 'remoto' });
+      assert.equal(r.acquired, true);
+      assert.equal(r.lease?.pinGroup, '0-9');
+    }
+    // 4th brielu lease on 0-9 is rejected, while bay9 & aethelion on 10-15 are NOT blocked!
+    const brielu4 = store.acquireLease({ pool: 'gcp-cpu', project: 'brielu', holder: 'remoto-4', tool: 'remoto' });
+    assert.equal(brielu4.acquired, false);
+    assert.ok(brielu4.reason?.includes('pin 0-9'));
+
+    const bay9Lease = store.acquireLease({ pool: 'gcp-cpu', project: 'bay9', holder: 'cc-run-1', tool: 'antigravity' });
+    assert.equal(bay9Lease.acquired, true);
+    assert.equal(bay9Lease.lease?.pinGroup, '10-15');
+
+    // Auto-spillover for brielu (pin 0-9 full, allowVps=true, Node command) -> vps!
+    const brieluSpill = store.recommendRoute('brielu', 'heavy-cpu', { command: 'npm test' });
+    assert.equal(brieluSpill.target, 'vps');
+    assert.equal(brieluSpill.pool, 'vps');
+    assert.equal(brieluSpill.spilledOverFrom, 'gcp-cpu');
+    assert.equal(brieluSpill.allowed, true);
+
+    // Fill remaining 3 lanes on pin 10-15 (total 4/4 on 10-15)
+    for (let i = 2; i <= 4; i++) {
+      assert.equal(
+        store.acquireLease({ pool: 'gcp-cpu', project: 'bay9', holder: `cc-run-${i}`, tool: 'antigravity' }).acquired,
+        true,
+      );
+    }
+
+    // Now pin 10-15 is full: Go/Python spill to VPS, but dotnet/Godot stay on gcp-cpu, and allowVps=false stays on gcp-cpu
+    const kernelSpill = store.recommendRoute('fabricas-kernel', 'heavy-cpu', { command: 'go test ./...' });
+    assert.equal(kernelSpill.target, 'vps');
+    assert.equal(kernelSpill.spilledOverFrom, 'gcp-cpu');
+
+    const bay9PySpill = store.recommendRoute('bay9', 'heavy-cpu', { command: 'python3 scripts/check-audio-assets.py' });
+    assert.equal(bay9PySpill.target, 'vps');
+
+    const bay9Dotnet = store.recommendRoute('bay9', 'heavy-cpu', { command: 'dotnet test Bay9.sln' });
+    assert.equal(bay9Dotnet.target, 'gcp-cpu');
+    assert.equal(bay9Dotnet.allowed, false);
+
+    const aethNoVps = store.recommendRoute('mmorpg-assets-3d', 'heavy-cpu', { command: 'python3 build.py' });
+    assert.equal(aethNoVps.target, 'gcp-cpu');
+    assert.equal(aethNoVps.allowed, false);
+
+    // VPS execution plan always injects SIN_GOOGLE=1 so remote-run --vps targets Carbon VPS directly
+    const vpsParsed = parseCcRunArgs(['fabricas-kernel', 'heavy-cpu', '--repo', '/repos/kernel', '--', 'go', 'test', './...'], '/tmp');
+    const vpsPlan = buildExecutionPlan({
+      parsed: vpsParsed,
+      recommendation: kernelSpill,
+      config: cfg,
+      homeDir: join(dir, 'home'),
+    });
+    assert.equal(vpsPlan.target, 'vps');
+    assert.equal(vpsPlan.env?.SIN_GOOGLE, '1');
+
+    // Explicit --target vps with dotnet warns clearly
+    const forcedDotnetVps = parseCcRunArgs(['bay9', 'heavy-cpu', '--target', 'vps', '--repo', '/repos/kernel', '--', 'dotnet', 'test'], '/tmp');
+    const forcedPlan = buildExecutionPlan({
+      parsed: forcedDotnetVps,
+      recommendation: bay9Dotnet,
+      config: cfg,
+      homeDir: join(dir, 'home'),
+    });
+    assert.equal(forcedPlan.env?.SIN_GOOGLE, '1');
+    assert.ok(forcedPlan.warnings.some((w) => w.includes('sin .NET ni Godot')));
+
+    // Live waiter queue tracking + Resources UI rendering
+    const waiter = store.registerWaiter({
+      pool: 'gcp-cpu',
+      project: 'bay9',
+      holder: 'bay9-master-arch',
+      tool: 'antigravity',
+      pid: process.pid,
+      command: 'gcp-cpu: dotnet test',
+      waitSeconds: 300,
+    });
+    const snap = store.getSnapshot();
+    assert.equal(snap.gcpCpuPins['0-9'].used, 3);
+    assert.equal(snap.gcpCpuPins['0-9'].capacity, 3);
+    assert.equal(snap.gcpCpuPins['10-15'].used, 4);
+    assert.equal(snap.gcpCpuPins['10-15'].capacity, 4);
+    assert.equal(snap.gcpCpuPins['10-15'].queued, 1);
+    assert.equal(snap.poolStatus['gcp-cpu'].queued, 1);
+    assert.equal(snap.waiters.length, 1);
+
+    const uiState = createInitialResourcesState();
+    uiState.data = snap;
+    uiState.draft = snap.config;
+    const html = renderResourcesTabHtml(uiState);
+    assert.ok(html.includes('0–9: 3/3'));
+    assert.ok(html.includes('10–15: 4/4 (+1 cola)'));
+    assert.ok(html.includes('COLA · gcp-cpu (10-15)'));
+    assert.ok(html.includes('cloudBudget.gcpBrieluLanes'));
+
+    assert.equal(store.unregisterWaiter(waiter.id).removed, true);
+    assert.equal(store.getSnapshot().waiters.length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

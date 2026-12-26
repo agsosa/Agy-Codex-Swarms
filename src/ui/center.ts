@@ -878,6 +878,7 @@ function updateResourcesField(kind: 'num' | 'proj' | 'projBool', path: string, v
         k === 'warnPct' ||
         k === 'criticalPct' ||
         k === 'gcpSharedLanes' ||
+        k === 'gcpBrieluLanes' ||
         k === 'gpuIdleStopMins'
       ) {
         draft.cloudBudget[k] = Math.round(num);
