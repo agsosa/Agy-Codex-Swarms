@@ -4,7 +4,8 @@ import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { createInterface } from 'node:readline';
+import type { Readable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { inferMimeType } from './board-store.js';
 import { locateAgyBinary } from './agy-locator.js';
@@ -32,6 +33,346 @@ const EMPTY_USAGE: UsageCounters = {
 };
 
 const DEFAULT_ACP_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_STDOUT_CLOSE_GRACE_MS = 250;
+const MAX_STDERR_HEAD_CHARS = 2048;
+const MAX_STDERR_TAIL_CHARS = 2048;
+const MAX_ERROR_EXCERPT_CHARS = 320;
+const MAX_MODELS_OUTPUT_CHARS = 512 * 1024;
+const MAX_WARNINGS_PER_STREAM = 3;
+export const DEFAULT_MAX_NDJSON_LINE_BYTES = 16 * 1024 * 1024;
+
+class BoundedStderrBuffer {
+  private readonly decoder = new StringDecoder('utf8');
+  private head = '';
+  private tail = '';
+  private truncated = false;
+  private flushed = false;
+
+  constructor(
+    private readonly headMax = MAX_STDERR_HEAD_CHARS,
+    private readonly tailMax = MAX_STDERR_TAIL_CHARS,
+  ) {}
+
+  reset(): void {
+    this.head = '';
+    this.tail = '';
+    this.truncated = false;
+  }
+
+  push(chunk: Buffer | string): void {
+    const decoded = typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
+    if (decoded) this.appendText(decoded);
+  }
+
+  private appendText(textChunk: string): void {
+    if (!this.truncated) {
+      const remainingHead = this.headMax - this.head.length;
+      if (textChunk.length <= remainingHead) {
+        this.head += textChunk;
+        return;
+      }
+      this.head += textChunk.slice(0, remainingHead);
+      const overflow = textChunk.slice(remainingHead);
+      this.truncated = true;
+      this.tail = overflow.length > this.tailMax ? overflow.slice(-this.tailMax) : overflow;
+      return;
+    }
+    this.tail = (this.tail + textChunk).slice(-this.tailMax);
+  }
+
+  flush(): string {
+    if (!this.flushed) {
+      this.flushed = true;
+      const rem = this.decoder.end();
+      if (rem) this.appendText(rem);
+    }
+    return this.getText();
+  }
+
+  getText(): string {
+    if (!this.truncated || !this.tail) return this.head;
+    return `${this.head}\n${this.tail}`;
+  }
+}
+
+export interface AgyErrorContext {
+  streamError?: string;
+  stderr?: string;
+  cause?: unknown;
+  exitCode?: number | null;
+  signal?: NodeJS.Signals | null;
+  reason?: string;
+}
+
+function defaultDiagnosticWarning(msg: string): void {
+  process.stderr.write(`[agy-codex-swarms:agy] ${msg}\n`);
+}
+
+function sanitizeBoundedExcerpt(raw: string | undefined, maxLen = MAX_ERROR_EXCERPT_CHARS): string {
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(' | ');
+  if (!cleaned) return '';
+  if (cleaned.length <= maxLen) return cleaned;
+  const headLen = Math.ceil((maxLen - 3) * 0.58);
+  const tailLen = Math.max(24, maxLen - 3 - headLen);
+  return `${cleaned.slice(0, headLen).trimEnd()} … ${cleaned.slice(-tailLen).trimStart()}`;
+}
+
+export function classifyAgyError(ctx: AgyErrorContext): string {
+  const causeErr = ctx.cause instanceof Error ? ctx.cause : null;
+  const causeCode = (ctx.cause as NodeJS.ErrnoException | null | undefined)?.code;
+  const causeMsg = causeErr?.message ?? (typeof ctx.cause === 'string' ? ctx.cause : '');
+  if (
+    !ctx.stderr?.trim() &&
+    !ctx.streamError?.trim() &&
+    !ctx.signal &&
+    !ctx.reason &&
+    /^Gemini \(agy\) /i.test(causeMsg)
+  ) {
+    return causeMsg;
+  }
+  const rawParts = [ctx.streamError?.trim(), ctx.stderr?.trim(), causeMsg.trim()].filter((s): s is string => Boolean(s));
+  const combined = rawParts.join('\n');
+  const excerpt = sanitizeBoundedExcerpt(ctx.streamError?.trim() || ctx.stderr?.trim() || causeMsg);
+  const stderrOnlyExcerpt =
+    ctx.streamError?.trim() && ctx.stderr?.trim() && !ctx.streamError.includes(ctx.stderr.trim().slice(0, 60))
+      ? sanitizeBoundedExcerpt(ctx.stderr, 200)
+      : '';
+
+  if (
+    causeCode === 'ENOENT' ||
+    /\bENOENT\b|command not found|not recognized as an internal or external command/i.test(combined)
+  ) {
+    const detail = excerpt ? ` (${excerpt})` : '';
+    return `Gemini (agy) CLI binary not found (ENOENT). Install Antigravity CLI (\`agy\`) or set AGY_BIN.${detail}`;
+  }
+  if (causeCode === 'EACCES' || /\bEACCES\b|permission denied.*agy/i.test(combined)) {
+    const detail = excerpt ? ` (${excerpt})` : '';
+    return `Gemini (agy) CLI binary is not executable (EACCES). Check permissions or AGY_BIN.${detail}`;
+  }
+  if (
+    /\b429\b|rate[\s_-]*limit|too many requests|quota[\s_-]*(exceeded|exhausted|reached)|insufficient[\s_-]*quota|RESOURCE_EXHAUSTED|usage limit|limit reached|overloaded|capacity/i.test(
+      combined,
+    )
+  ) {
+    return excerpt
+      ? `Gemini (agy) rate limit / quota reached (429): ${excerpt}`
+      : 'Gemini (agy) rate limit / quota reached (429)';
+  }
+  if (
+    /\b401\b|\b403\b|unauthenticated|unauthorized|authentication[\s_-]*(failed|error|required)|invalid[\s_-]*api[\s_-]*key|api key.*invalid|oauth.*(expired|invalid|revoked)|token[\s_-]*(expired|invalid|revoked)|not logged in|please log ?in|sign in|login required|credentials.*(expired|invalid|missing)|UNAUTHENTICATED/i.test(
+      combined,
+    )
+  ) {
+    return excerpt
+      ? `Gemini (agy) authentication failed / expired — sign in with Google via \`agy\` to re-authenticate: ${excerpt}`
+      : 'Gemini (agy) authentication failed / expired — sign in with Google via `agy` to re-authenticate';
+  }
+  if (ctx.signal) {
+    const detail = excerpt ? `: ${excerpt}` : '';
+    return `Gemini (agy) process terminated by signal ${ctx.signal}${detail}`;
+  }
+  if (ctx.reason) {
+    const detail = excerpt ? `: ${excerpt}` : '';
+    return `Gemini (agy) ${ctx.reason}${detail}`;
+  }
+  if (ctx.streamError?.trim()) {
+    const main = sanitizeBoundedExcerpt(ctx.streamError, MAX_ERROR_EXCERPT_CHARS);
+    return stderrOnlyExcerpt ? `${main} (stderr: ${stderrOnlyExcerpt})` : main;
+  }
+  if (excerpt) {
+    return excerpt;
+  }
+  return `agy exited unexpectedly (${ctx.signal ?? ctx.exitCode ?? 'unknown'})`;
+}
+
+function makeCodedError(message: string, cause?: unknown): Error {
+  const err = new Error(message) as NodeJS.ErrnoException;
+  const code = (cause as NodeJS.ErrnoException | null | undefined)?.code;
+  if (typeof code === 'string' && code) err.code = code;
+  return err;
+}
+
+function isSpawnBinaryError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === 'ENOENT' || code === 'EACCES';
+}
+
+function isStdinWritable(stdin: NodeJS.WritableStream | null | undefined): boolean {
+  if (!stdin) return false;
+  const w = stdin as NodeJS.WritableStream & {
+    destroyed?: boolean;
+    writableEnded?: boolean;
+    writableFinished?: boolean;
+    writable?: boolean;
+    errored?: Error | null;
+  };
+  return !w.destroyed && !w.writableEnded && !w.writableFinished && w.writable !== false && !w.errored;
+}
+
+export interface NdjsonLineReaderOptions {
+  maxLineBytes?: number;
+  onLine: (line: string) => void;
+  onOversizedLine?: (droppedBytes: number, maxLineBytes: number) => void;
+  onEnd?: () => void;
+  onError?: (err: Error) => void;
+}
+
+/**
+ * Bounded, UTF-8 multi-byte safe NDJSON line reader built on StringDecoder.
+ * - Reassembles split chunks (including multi-byte UTF-8 sequences split mid-codepoint).
+ * - Drops oversized single lines without buffering unbounded memory, then resumes on next `\n`.
+ * - Flushes trailing incomplete lines on stream end/close or explicit `flush()`.
+ */
+export class NdjsonLineReader {
+  private readonly decoder = new StringDecoder('utf8');
+  private readonly maxLineBytes: number;
+  private buffer = '';
+  private bufferedBytes = 0;
+  private discardingOversized = false;
+  private discardedBytes = 0;
+  private closed = false;
+  private flushed = false;
+  private endNotified = false;
+  private readonly onDataBound: (chunk: Buffer | string) => void;
+  private readonly onEndBound: () => void;
+  private readonly onCloseBound: () => void;
+  private readonly onErrorBound: (err: Error) => void;
+
+  constructor(
+    private readonly stream: Readable,
+    private readonly opts: NdjsonLineReaderOptions,
+  ) {
+    this.maxLineBytes = Math.max(64, opts.maxLineBytes ?? DEFAULT_MAX_NDJSON_LINE_BYTES);
+    this.onDataBound = (chunk) => {
+      if (this.closed) return;
+      const decoded = typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
+      if (decoded) this.pushText(decoded);
+    };
+    this.onEndBound = () => {
+      if (this.closed) return;
+      this.flush();
+      this.notifyEnd();
+    };
+    this.onCloseBound = () => {
+      if (this.closed) return;
+      this.flush();
+      this.notifyEnd();
+    };
+    this.onErrorBound = (err) => {
+      if (this.closed) return;
+      this.opts.onError?.(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    stream.on('data', this.onDataBound);
+    stream.on('end', this.onEndBound);
+    stream.on('close', this.onCloseBound);
+    stream.on('error', this.onErrorBound);
+  }
+
+  private notifyEnd(): void {
+    if (this.endNotified || this.closed) return;
+    this.endNotified = true;
+    this.opts.onEnd?.();
+  }
+
+  private emitRawLine(rawLine: string): void {
+    if (this.closed) return;
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!line.trim()) return;
+    this.opts.onLine(line);
+  }
+
+  private pushText(textChunk: string): void {
+    let start = 0;
+    while (start < textChunk.length && !this.closed) {
+      const nl = textChunk.indexOf('\n', start);
+      if (nl === -1) {
+        const frag = textChunk.slice(start);
+        const fragBytes = Buffer.byteLength(frag, 'utf8');
+        if (this.discardingOversized) {
+          this.discardedBytes += fragBytes;
+          return;
+        }
+        if (this.bufferedBytes + fragBytes > this.maxLineBytes) {
+          this.discardedBytes = this.bufferedBytes + fragBytes;
+          this.buffer = '';
+          this.bufferedBytes = 0;
+          this.discardingOversized = true;
+          return;
+        }
+        this.buffer += frag;
+        this.bufferedBytes += fragBytes;
+        return;
+      }
+
+      const seg = textChunk.slice(start, nl);
+      start = nl + 1;
+      const segBytes = Buffer.byteLength(seg, 'utf8');
+      if (this.discardingOversized) {
+        this.discardedBytes += segBytes;
+        const dropped = this.discardedBytes;
+        this.discardingOversized = false;
+        this.discardedBytes = 0;
+        this.opts.onOversizedLine?.(dropped, this.maxLineBytes);
+        continue;
+      }
+      if (this.bufferedBytes + segBytes > this.maxLineBytes) {
+        const dropped = this.bufferedBytes + segBytes;
+        this.buffer = '';
+        this.bufferedBytes = 0;
+        this.opts.onOversizedLine?.(dropped, this.maxLineBytes);
+        continue;
+      }
+      const rawLine = this.buffer ? this.buffer + seg : seg;
+      this.buffer = '';
+      this.bufferedBytes = 0;
+      this.emitRawLine(rawLine);
+    }
+  }
+
+  flush(): void {
+    if (this.flushed || this.closed) return;
+    this.flushed = true;
+    const tail = this.decoder.end();
+    if (tail) this.pushText(tail);
+    if (this.closed) return;
+    if (this.discardingOversized) {
+      const dropped = this.discardedBytes;
+      this.discardingOversized = false;
+      this.discardedBytes = 0;
+      this.opts.onOversizedLine?.(dropped, this.maxLineBytes);
+      return;
+    }
+    if (this.buffer) {
+      const rawLine = this.buffer;
+      this.buffer = '';
+      this.bufferedBytes = 0;
+      this.emitRawLine(rawLine);
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.buffer = '';
+    this.bufferedBytes = 0;
+    this.discardingOversized = false;
+    this.discardedBytes = 0;
+    this.stream.off('data', this.onDataBound);
+    this.stream.off('end', this.onEndBound);
+    this.stream.off('close', this.onCloseBound);
+    this.stream.off('error', this.onErrorBound);
+    if (this.stream.listenerCount('error') === 0) {
+      this.stream.on('error', () => {});
+    }
+  }
+}
 
 interface AcpInFlight {
   id: number;
@@ -45,7 +386,7 @@ interface AcpInFlight {
 class AcpPersistentSession {
   readonly proc: ChildProcess;
   readonly cwd: string;
-  readonly lines: ReturnType<typeof createInterface>;
+  readonly reader: NdjsonLineReader | null;
   initialized = false;
   sessionLoaded = false;
   closed = false;
@@ -53,33 +394,140 @@ class AcpPersistentSession {
   availableModels: string[] = [];
   configOptions: Json[] = [];
   private requestId = 0;
-  private stderr = '';
+  private readonly stderrBuf = new BoundedStderrBuffer();
+  private warningCount = 0;
   private idleTimer: NodeJS.Timeout | null = null;
+  private cancelTimer: NodeJS.Timeout | null = null;
+  private stdoutCloseTimer: NodeJS.Timeout | null = null;
+  private stopProcessEnd: (() => void) | null = null;
   private inFlight: AcpInFlight | null = null;
 
   constructor(
     proc: ChildProcess,
     private st: AgyThreadState,
     private idleTimeoutMs: number,
+    private maxLineBytes: number,
+    private stdoutCloseGraceMs: number,
+    private onWarning: (msg: string) => void,
   ) {
     this.proc = proc;
     this.cwd = st.cwd;
-    this.lines = createInterface({ input: proc.stdout! });
 
-    proc.once('error', (err) => this.handleClose(err));
-    proc.stdin?.on('error', (err) => this.handleClose(err));
-    this.lines.on('error', (err) => this.handleClose(err));
-    proc.stderr?.on('data', (chunk) => {
-      this.stderr = (this.stderr + chunk).slice(-4096);
+    proc.once('error', (err) => {
+      const msg = classifyAgyError({ cause: err, stderr: this.stderrBuf.flush() });
+      this.handleClose(makeCodedError(msg, err));
     });
-    onProcessEnd(proc, (code, signal) => {
-      const msg = this.stderr.trim() || `agy acp exited unexpectedly (${signal ?? code})`;
+    proc.stdin?.on('error', (err) => {
+      if (this.closed || this.st.interrupted) {
+        this.handleClose();
+        return;
+      }
+      const msg = classifyAgyError({ cause: err, stderr: this.stderrBuf.flush(), reason: 'acp stdin error' });
+      this.handleClose(makeCodedError(msg, err));
+    });
+    proc.stderr?.on('error', () => {});
+    proc.stderr?.on('data', (chunk: Buffer | string) => {
+      this.stderrBuf.push(chunk);
+    });
+    proc.stderr?.once('end', () => {
+      this.stderrBuf.flush();
+    });
+
+    this.stopProcessEnd = onProcessEnd(proc, (code, signal) => {
+      if (this.closed) return;
+      this.reader?.flush();
+      const stderrText = this.stderrBuf.flush();
+      if (!this.inFlight) {
+        this.close();
+        return;
+      }
+      if (this.st.interrupted) {
+        this.handleClose();
+        return;
+      }
+      const msg = classifyAgyError({ stderr: stderrText, exitCode: code, signal });
       this.handleClose(new Error(msg));
     });
-    this.lines.on('line', (line) => {
-      if (this.closed) return;
-      this.handleMessage(parseLine(line));
+
+    if (!proc.stdout) {
+      this.reader = null;
+      queueMicrotask(() => this.handleClose(new Error('Gemini (agy) acp stdout unavailable')));
+      return;
+    }
+
+    this.reader = new NdjsonLineReader(proc.stdout, {
+      maxLineBytes: this.maxLineBytes,
+      onLine: (line) => {
+        if (this.closed) return;
+        const parsed = parseNdjsonLine(line, (bad) => {
+          this.warnBounded(`ignored malformed ACP NDJSON line: ${sanitizeBoundedExcerpt(bad, 160)}`);
+        });
+        if (!parsed) return;
+        this.handleMessage(parsed);
+      },
+      onOversizedLine: (droppedBytes, limit) => {
+        this.warnBounded(`dropped oversized ACP NDJSON stdout line (${droppedBytes} bytes > ${limit} byte cap)`);
+      },
+      onError: (err) => {
+        const msg = classifyAgyError({ cause: err, stderr: this.stderrBuf.flush(), reason: 'acp stdout read error' });
+        this.handleClose(new Error(msg));
+      },
+      onEnd: () => {
+        if (this.closed) return;
+        if (!this.inFlight) {
+          this.close();
+          return;
+        }
+        this.armStdoutCloseTimer();
+      },
     });
+  }
+
+  private warnBounded(msg: string): void {
+    if (this.warningCount < MAX_WARNINGS_PER_STREAM) {
+      this.warningCount += 1;
+      this.onWarning(msg);
+    } else if (this.warningCount === MAX_WARNINGS_PER_STREAM) {
+      this.warningCount += 1;
+      this.onWarning('further NDJSON stream warnings suppressed for this ACP session');
+    }
+  }
+
+  private clearCancelTimer(): void {
+    if (this.cancelTimer) {
+      clearTimeout(this.cancelTimer);
+      this.cancelTimer = null;
+    }
+  }
+
+  private clearStdoutCloseTimer(): void {
+    if (this.stdoutCloseTimer) {
+      clearTimeout(this.stdoutCloseTimer);
+      this.stdoutCloseTimer = null;
+    }
+  }
+
+  private armStdoutCloseTimer(): void {
+    this.clearStdoutCloseTimer();
+    const graceMs = Math.max(10, this.stdoutCloseGraceMs);
+    this.stdoutCloseTimer = setTimeout(() => {
+      this.stdoutCloseTimer = null;
+      if (this.closed) return;
+      if (!this.inFlight) {
+        this.close();
+        return;
+      }
+      if (this.st.interrupted) {
+        this.handleClose();
+        return;
+      }
+      const msg = classifyAgyError({
+        stderr: this.stderrBuf.flush(),
+        reason: 'acp stdout closed unexpectedly mid-turn',
+      });
+      this.handleClose(new Error(msg));
+    }, graceMs);
+    this.stdoutCloseTimer.unref?.();
   }
 
   isAlive(): boolean {
@@ -88,7 +536,7 @@ class AcpPersistentSession {
       this.proc.exitCode == null &&
       this.proc.signalCode == null &&
       !this.proc.killed &&
-      Boolean(this.proc.stdin && !this.proc.stdin.destroyed && !this.proc.stdin.writableEnded)
+      isStdinWritable(this.proc.stdin)
     );
   }
 
@@ -107,10 +555,26 @@ class AcpPersistentSession {
   }
 
   sendRaw(payload: Json): void {
-    if (!this.isAlive() || !this.proc.stdin) {
+    if (!this.isAlive() || !isStdinWritable(this.proc.stdin)) {
       throw new Error('agy acp stdin closed');
     }
-    this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n');
+    const serialized = JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n';
+    try {
+      this.proc.stdin!.write(serialized, (err) => {
+        if (err && !this.closed) {
+          if (this.st.interrupted) {
+            this.handleClose();
+          } else {
+            const msg = classifyAgyError({ cause: err, stderr: this.stderrBuf.flush(), reason: 'acp stdin write failed' });
+            this.handleClose(makeCodedError(msg, err));
+          }
+        }
+      });
+    } catch (err) {
+      const msg = classifyAgyError({ cause: err, stderr: this.stderrBuf.flush(), reason: 'acp stdin closed' });
+      this.handleClose(this.st.interrupted ? undefined : makeCodedError(msg, err));
+      throw new Error('agy acp stdin closed');
+    }
   }
 
   request(method: string, params: Json, timeoutMs?: number, output?: TurnOutput): Promise<Json> {
@@ -121,6 +585,9 @@ class AcpPersistentSession {
       return Promise.reject(new Error(`agy acp busy with ${this.inFlight.method}`));
     }
     this.clearIdleTimer();
+    if (method === 'session/prompt') {
+      this.stderrBuf.reset();
+    }
     const id = ++this.requestId;
     return new Promise<Json>((resolve, reject) => {
       const entry: AcpInFlight = { id, method, output, resolve, reject };
@@ -132,6 +599,7 @@ class AcpPersistentSession {
             reject(new Error(`agy acp timeout during ${method}`));
           }
         }, timeoutMs);
+        entry.timer.unref?.();
       }
       this.inFlight = entry;
       try {
@@ -139,8 +607,9 @@ class AcpPersistentSession {
       } catch (err) {
         if (entry.timer) clearTimeout(entry.timer);
         if (this.inFlight === entry) this.inFlight = null;
-        this.close();
-        reject(err instanceof Error ? err : new Error(String(err)));
+        const wrapped = err instanceof Error ? err : new Error(String(err));
+        this.handleClose(wrapped);
+        reject(wrapped);
       }
     });
   }
@@ -148,6 +617,7 @@ class AcpPersistentSession {
   cancelActive(sessionId: string | null): void {
     const active = this.inFlight;
     if (!active) return;
+    this.clearCancelTimer();
     if (sessionId && this.isAlive()) {
       try {
         this.sendRaw({ method: 'session/cancel', params: { sessionId } });
@@ -155,10 +625,11 @@ class AcpPersistentSession {
         this.close();
         return;
       }
-      const killTimer = setTimeout(() => {
+      this.cancelTimer = setTimeout(() => {
+        this.cancelTimer = null;
         if (this.inFlight === active) this.close();
       }, 1500);
-      killTimer.unref?.();
+      this.cancelTimer.unref?.();
     } else {
       this.close();
     }
@@ -172,14 +643,18 @@ class AcpPersistentSession {
     if (this.closed) return;
     this.closed = true;
     this.clearIdleTimer();
-    this.lines.close();
+    this.clearCancelTimer();
+    this.clearStdoutCloseTimer();
+    this.stopProcessEnd?.();
+    this.stopProcessEnd = null;
+    this.reader?.close();
     if (this.st.acpSession === this) this.st.acpSession = null;
     if (this.st.activeProc === this.proc) this.st.activeProc = null;
     const pending = this.inFlight;
     this.inFlight = null;
     if (pending) {
       if (pending.timer) clearTimeout(pending.timer);
-      if (this.st.interrupted && !err) {
+      if (this.st.interrupted) {
         pending.resolve({ stopReason: 'cancelled' });
       } else {
         pending.reject(err ?? new Error('agy acp session closed'));
@@ -225,8 +700,13 @@ class AcpPersistentSession {
     if (!active || Number(msg.id) !== active.id) return;
     this.inFlight = null;
     if (active.timer) clearTimeout(active.timer);
+    this.clearCancelTimer();
+    this.clearStdoutCloseTimer();
     if (msg.error) {
-      active.reject(new Error(String(object(msg.error).message ?? 'agy acp request failed')));
+      const errObj = object(msg.error);
+      const code = errObj.code != null ? ` (code ${String(errObj.code)})` : '';
+      const rawMsg = String(errObj.message ?? 'agy acp request failed') + code;
+      active.reject(new Error(classifyAgyError({ streamError: rawMsg, stderr: this.stderrBuf.getText() })));
     } else {
       active.resolve(object(msg.result));
     }
@@ -262,11 +742,23 @@ export function resolveAgyModelFlag(model: string, effort?: string): string {
 }
 
 function object(value: unknown): Json {
-  return value && typeof value === 'object' ? value as Json : {};
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Json : {};
 }
 
-function parseLine(line: string): Json {
-  try { return object(JSON.parse(line)); } catch { return {}; }
+export function parseNdjsonLine(line: string, onMalformed?: (rawLine: string) => void): Json | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Json;
+    }
+    onMalformed?.(trimmed);
+    return null;
+  } catch {
+    onMalformed?.(trimmed);
+    return null;
+  }
 }
 
 function text(value: unknown): string {
@@ -312,7 +804,7 @@ function terminateProcessTree(proc: ChildProcess): void {
   if (!running()) return;
   const killChild = () => {
     if (!running()) return;
-    try { proc.stdin?.end(); } catch { /* pipe already closed */ }
+    try { if (isStdinWritable(proc.stdin)) proc.stdin!.end(); } catch { /* pipe already closed */ }
     try { proc.kill(); } catch { /* process already gone */ }
   };
   // Keep the parent alive until taskkill has enumerated its descendants.
@@ -332,15 +824,37 @@ function terminateProcessTree(proc: ChildProcess): void {
 
 // Prefer 'close' so the final stdout chunk is processed. A grandchild can
 // inherit a pipe and keep it open indefinitely after the CLI itself exits.
-function onProcessEnd(proc: ChildProcess, callback: (code: number | null, signal: NodeJS.Signals | null) => void) {
+function onProcessEnd(
+  proc: ChildProcess,
+  callback: (code: number | null, signal: NodeJS.Signals | null) => void,
+): () => void {
   let timer: NodeJS.Timeout | undefined;
-  const close = (code: number | null, signal: NodeJS.Signals | null) => {
-    clearTimeout(timer);
-    proc.off('close', close);
+  let fired = false;
+  const cleanup = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    proc.off('close', onClose);
+    proc.off('exit', onExit);
+  };
+  const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (fired) return;
+    fired = true;
+    cleanup();
     callback(code, signal);
   };
-  proc.once('close', close);
-  proc.once('exit', (code, signal) => { timer = setTimeout(close, 250, code, signal); });
+  const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+    finish(code, signal);
+  };
+  const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (fired || timer) return;
+    timer = setTimeout(finish, 250, code, signal);
+    timer.unref?.();
+  };
+  proc.once('close', onClose);
+  proc.once('exit', onExit);
+  return cleanup;
 }
 
 function finiteNumber(value: unknown): number | undefined {
@@ -564,6 +1078,9 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
   private started = false;
   private starting?: Promise<void>;
   private spawnFn: typeof spawn;
+  private maxLineBytes: number;
+  private stdoutCloseGraceMs: number;
+  private onWarning: (msg: string) => void;
 
   constructor(private opts: {
     binaryInfo?: RuntimeBinaryInfo;
@@ -571,9 +1088,15 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
     acpTimeoutMs?: number;
     acpIdleTimeoutMs?: number;
     preferStreamJson?: boolean;
+    maxLineBytes?: number;
+    stdoutCloseGraceMs?: number;
+    onWarning?: (msg: string) => void;
   } = {}) {
     super();
     this.spawnFn = opts.spawnFn ?? spawn;
+    this.maxLineBytes = opts.maxLineBytes ?? DEFAULT_MAX_NDJSON_LINE_BYTES;
+    this.stdoutCloseGraceMs = opts.stdoutCloseGraceMs ?? DEFAULT_STDOUT_CLOSE_GRACE_MS;
+    this.onWarning = opts.onWarning ?? defaultDiagnosticWarning;
   }
 
   getBinaryInfo(forceRefresh = false) {
@@ -613,18 +1136,34 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
     const isCmdShim = Boolean(info.isCmdShim);
     const cmd = isCmdShim && process.platform === 'win32' ? `"${info.path}"` : info.path;
     const raw = await new Promise<string>((resolve, reject) => {
-      const proc = this.spawnFn(cmd, ['usage', '--json'], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        shell: isCmdShim,
-      });
+      let proc: ChildProcess;
+      try {
+        proc = this.spawnFn(cmd, ['usage', '--json'], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+          shell: isCmdShim,
+        });
+      } catch (err) {
+        reject(new Error(classifyAgyError({ cause: err })));
+        return;
+      }
       let stdout = '';
-      let stderr = '';
+      const stdoutDecoder = new StringDecoder('utf8');
+      const stderrBuf = new BoundedStderrBuffer(4096, 4096);
       let settled = false;
+      let stopProcessEnd: (() => void) | null = null;
+      const flushDecoders = () => {
+        const outTail = stdoutDecoder.end();
+        if (outTail && stdout.length < 1024 * 1024) stdout += outTail;
+        stderrBuf.flush();
+      };
       const done = (err?: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        stopProcessEnd?.();
+        stopProcessEnd = null;
+        flushDecoders();
         if (err) reject(err);
         else resolve(stdout);
       };
@@ -633,16 +1172,20 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
         done(new Error(`agy usage --json timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref?.();
-      proc.stdout?.on('data', (chunk) => {
-        if (stdout.length < 1024 * 1024) stdout += chunk.toString('utf8');
+      proc.stdout?.on('error', () => {});
+      proc.stdout?.on('data', (chunk: Buffer | string) => {
+        const decoded = typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
+        if (decoded && stdout.length < 1024 * 1024) stdout += decoded;
       });
-      proc.stderr?.on('data', (chunk) => {
-        if (stderr.length < 8192) stderr += chunk.toString('utf8');
+      proc.stderr?.on('error', () => {});
+      proc.stderr?.on('data', (chunk: Buffer | string) => {
+        stderrBuf.push(chunk);
       });
-      proc.once('error', (err) => done(err));
-      onProcessEnd(proc, (code, signal) => {
-        if (code === 0) done();
-        else done(new Error((stderr || stdout || `agy usage failed (${signal ?? code})`).trim().slice(0, 400)));
+      proc.once('error', (err) => done(new Error(classifyAgyError({ cause: err, stderr: stderrBuf.flush() }))));
+      stopProcessEnd = onProcessEnd(proc, (code, signal) => {
+        flushDecoders();
+        if (code === 0 && !signal) done();
+        else done(new Error(classifyAgyError({ stderr: stderrBuf.getText() || stdout, exitCode: code, signal })));
       });
     });
     const trimmed = raw.trim();
@@ -658,17 +1201,40 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
 
   private async refreshModels() {
     const proc = this.launch(['models']);
-    proc.stdin?.on('error', () => {}).end();
+    proc.stdin?.on('error', () => {});
+    if (isStdinWritable(proc.stdin)) {
+      try { proc.stdin!.end(); } catch { /* pipe already closed */ }
+    }
+    proc.stderr?.on('error', () => {});
     proc.stderr?.resume();
     let output = '';
-    proc.stdout?.on('data', chunk => { output += chunk; });
+    const outDecoder = new StringDecoder('utf8');
+    proc.stdout?.on('error', () => {});
+    proc.stdout?.on('data', (chunk: Buffer | string) => {
+      if (output.length >= MAX_MODELS_OUTPUT_CHARS) return;
+      const decoded = typeof chunk === 'string' ? chunk : outDecoder.write(chunk);
+      if (decoded) output += decoded.slice(0, MAX_MODELS_OUTPUT_CHARS - output.length);
+    });
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => { terminateProcessTree(proc); resolve(); }, 5000);
-      proc.once('error', err => { clearTimeout(timer); reject(err); });
-      onProcessEnd(proc, code => {
+      let settled = false;
+      let stopProcessEnd: (() => void) | null = null;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        if (code === 0) resolve();
-        else reject(new Error('agy models failed'));
+        stopProcessEnd?.();
+        stopProcessEnd = null;
+        const tail = outDecoder.end();
+        if (tail && output.length < MAX_MODELS_OUTPUT_CHARS) output += tail;
+        if (err) reject(err);
+        else resolve();
+      };
+      const timer = setTimeout(() => { terminateProcessTree(proc); finish(); }, 5000);
+      timer.unref?.();
+      proc.once('error', err => finish(err));
+      stopProcessEnd = onProcessEnd(proc, code => {
+        if (code === 0) finish();
+        else finish(new Error('agy models failed'));
       });
     });
     const models = new Map(DEFAULT_GEMINI_MODELS.map(m => [m.id, m]));
@@ -752,19 +1318,26 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
     }
 
     notify('turn/started', { turn: { id: turnId } });
+    let completedEmitted = false;
     // Return the id before even a synchronous launch failure can complete the turn.
     setImmediate(async () => {
       let error: { message: string } | undefined;
       try {
         if (!st.interrupted) await this.runTurn(st, prompt, output, opts.images);
       } catch (err) {
-        if (!st.interrupted) error = { message: err instanceof Error ? err.message : String(err) };
+        if (!st.interrupted) {
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const alreadyClassified = /^Gemini \(agy\) /i.test(rawMsg);
+          error = { message: alreadyClassified ? rawMsg : classifyAgyError({ cause: err }) };
+        }
       }
+      if (completedEmitted) return;
+      completedEmitted = true;
       const status = st.interrupted ? 'interrupted' : error ? 'failed' : 'completed';
       if (output.turnUsage) st.committedUsage = addUsage(st.committedUsage ?? EMPTY_USAGE, output.turnUsage);
       if (output.lastContextUsed > 0) st.lastContextUsed = output.lastContextUsed;
       if (output.contextWindow != null && output.contextWindow > 0) st.contextWindow = output.contextWindow;
-      st.activeTurnId = null;
+      if (st.activeTurnId === turnId) st.activeTurnId = null;
       output.flushThought();
       const text = output.finalText.trim();
       if (text) {
@@ -817,8 +1390,9 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
         await this.runAcpTurn(st, prompt, model, output, images, () => { initialized = true; });
         return;
       } catch (err) {
-        // Never replay a prompt which may already have run tools.
-        if (initialized || st.interrupted) throw err;
+        // Never replay a prompt which may already have run tools, and do not
+        // retry stream-json when the CLI binary itself failed to spawn (ENOENT/EACCES).
+        if (initialized || st.interrupted || isSpawnBinaryError(err)) throw err;
         st.acpMode = false;
       }
     }
@@ -851,6 +1425,9 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
       proc,
       st,
       this.opts.acpIdleTimeoutMs ?? DEFAULT_ACP_IDLE_TIMEOUT_MS,
+      this.maxLineBytes,
+      this.stdoutCloseGraceMs,
+      this.onWarning,
     );
     st.acpSession = session;
     st.activeProc = proc;
@@ -906,7 +1483,9 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
     const tryConfig = async (method: string, params: Json) => {
       try {
         await session.request(method, params, timeoutMs);
-      } catch {
+      } catch (err) {
+        // If the ACP process died mid-config, surface the crash rather than swallowing it.
+        if (!session.isAlive()) throw err;
         // Older or restricted ACP servers may reject optional config mutations.
       }
     };
@@ -979,46 +1558,129 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
     st.activeProc = proc;
     return new Promise((resolve, reject) => {
       let settled = false;
-      let stderr = '';
+      const stderrBuf = new BoundedStderrBuffer();
       let streamError = '';
-      const lines = createInterface({ input: proc.stdout! });
+      let warningCount = 0;
+      let reader: NdjsonLineReader | null = null;
+      let stdoutCloseTimer: NodeJS.Timeout | null = null;
+      let stopProcessEnd: (() => void) | null = null;
+
+      const warn = (msg: string) => {
+        if (warningCount < MAX_WARNINGS_PER_STREAM) {
+          warningCount += 1;
+          this.onWarning(msg);
+        } else if (warningCount === MAX_WARNINGS_PER_STREAM) {
+          warningCount += 1;
+          this.onWarning('further NDJSON stream warnings suppressed for this turn');
+        }
+      };
+
       const finish = (error?: Error) => {
         if (settled) return;
         settled = true;
-        lines.close();
-        st.activeProc = null;
+        if (stdoutCloseTimer) {
+          clearTimeout(stdoutCloseTimer);
+          stdoutCloseTimer = null;
+        }
+        stopProcessEnd?.();
+        stopProcessEnd = null;
+        reader?.close();
+        if (st.activeProc === proc) st.activeProc = null;
         st.cancel = undefined;
         terminateProcessTree(proc);
-        if (error) reject(error);
+        if (error && !st.interrupted) reject(error);
         else resolve();
       };
 
-      proc.once('error', finish);
-      proc.stdin?.on('error', finish);
-      lines.on('error', finish);
-      proc.stderr?.on('data', (chunk) => {
-        stderr = (stderr + chunk).slice(-4096);
+      proc.once('error', (err) => finish(makeCodedError(classifyAgyError({ cause: err, stderr: stderrBuf.flush() }), err)));
+      proc.stdin?.on('error', (err) => {
+        if (settled || st.interrupted) return;
+        finish(new Error(classifyAgyError({ cause: err, stderr: stderrBuf.flush(), reason: 'stdin error' })));
       });
-      onProcessEnd(proc, (code, signal) => {
+      proc.stderr?.on('error', () => {});
+      proc.stderr?.on('data', (chunk: Buffer | string) => {
+        stderrBuf.push(chunk);
+      });
+      proc.stderr?.once('end', () => {
+        stderrBuf.flush();
+      });
+
+      stopProcessEnd = onProcessEnd(proc, (code, signal) => {
         if (settled) return;
-        if (code === 0 && !streamError) finish();
-        else finish(new Error(streamError || stderr.trim() || 'agy exited unexpectedly (' + (signal ?? code) + ')'));
+        reader?.flush();
+        const stderrText = stderrBuf.flush();
+        if (st.interrupted) {
+          finish();
+          return;
+        }
+        if (code === 0 && !signal && !streamError) {
+          finish();
+        } else {
+          finish(
+            new Error(
+              classifyAgyError({
+                streamError,
+                stderr: stderrText,
+                exitCode: code,
+                signal,
+              }),
+            ),
+          );
+        }
       });
 
       st.cancel = () => finish();
 
-      lines.on('line', (line) => {
-        if (settled || st.interrupted) return;
-        const event = parseLine(line);
-        const id = event.conversationId ?? event.session_id ?? event.sessionId;
-        if (typeof id === 'string' && id) st.sessionId = id;
-        if (event.type === 'error' || event.is_error || event.status === 'error') {
-          streamError = text(event.message ?? object(event.error).message ?? event.error ?? event.result) || 'agy turn failed';
-        } else {
-          output.update(event);
-        }
+      if (!proc.stdout) {
+        finish(new Error('Gemini (agy) process stdout unavailable'));
+        return;
+      }
+
+      reader = new NdjsonLineReader(proc.stdout, {
+        maxLineBytes: this.maxLineBytes,
+        onLine: (line) => {
+          if (settled || st.interrupted) return;
+          const event = parseNdjsonLine(line, (bad) => warn(`ignored malformed NDJSON line: ${sanitizeBoundedExcerpt(bad, 160)}`));
+          if (!event) return;
+          const id = event.conversationId ?? event.session_id ?? event.sessionId;
+          if (typeof id === 'string' && id) st.sessionId = id;
+          if (event.type === 'error' || event.is_error || event.status === 'error') {
+            streamError = text(event.message ?? object(event.error).message ?? event.error ?? event.result) || 'agy turn failed';
+          } else {
+            output.update(event);
+          }
+        },
+        onOversizedLine: (droppedBytes, limit) => {
+          warn(`dropped oversized NDJSON stdout line (${droppedBytes} bytes > ${limit} byte cap)`);
+        },
+        onError: (err) => {
+          finish(new Error(classifyAgyError({ cause: err, stderr: stderrBuf.flush(), reason: 'stdout read error' })));
+        },
+        onEnd: () => {
+          if (settled) return;
+          const graceMs = Math.max(10, this.stdoutCloseGraceMs);
+          stdoutCloseTimer = setTimeout(() => {
+            stdoutCloseTimer = null;
+            if (settled) return;
+            finish(
+              new Error(
+                classifyAgyError({
+                  streamError,
+                  stderr: stderrBuf.flush(),
+                  reason: 'stdout closed unexpectedly before process exit',
+                }),
+              ),
+            );
+          }, graceMs);
+          stdoutCloseTimer.unref?.();
+        },
       });
-      proc.stdin?.end();
+
+      try {
+        if (isStdinWritable(proc.stdin)) proc.stdin!.end();
+      } catch {
+        /* pipe already closed */
+      }
     });
   }
 
