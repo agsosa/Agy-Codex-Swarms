@@ -297,6 +297,39 @@ async function main() {
         computeData?.poolStatus?.['local-build'],
       'ui_compute should return poolStatus for all compute pools',
     );
+    const validDoctorHealth = new Set(['healthy', 'degraded', 'critical']);
+    assert.ok(
+      validDoctorHealth.has(computeData?.doctor?.health) && Array.isArray(computeData?.doctor?.findings),
+      'ui_compute should return doctor report with valid health and findings array',
+    );
+
+    const resDoctor = await client.callTool({
+      name: 'codex_swarm_resources',
+      arguments: { action: 'doctor' },
+    });
+    assert.ok(!resDoctor.isError, 'codex_swarm_resources(doctor) should succeed');
+    const doctorData = resDoctor.structuredContent;
+    assert.ok(validDoctorHealth.has(doctorData?.health), 'codex_swarm_resources(doctor) should return valid health');
+    assert.ok(
+      doctorData?.burn &&
+        typeof doctorData.burn.last24hUsd === 'number' &&
+        typeof doctorData.burn.last7dUsd === 'number' &&
+        typeof doctorData.burn.avgDailyUsd7d === 'number' &&
+        typeof doctorData.burn.activeHourlyBurnUsd === 'number' &&
+        typeof doctorData.burn.projectedMonthEndUsd === 'number',
+      'codex_swarm_resources(doctor) should return ComputeBurnAnalytics burn object',
+    );
+    assert.ok(Array.isArray(doctorData?.findings), 'codex_swarm_resources(doctor) should return findings array');
+    assert.equal(
+      computeData.doctor.health,
+      doctorData.health,
+      'ui_compute doctor.health should match codex_swarm_resources(doctor).health',
+    );
+    assert.deepEqual(
+      computeData.doctor.findings.map((f) => f.code),
+      doctorData.findings.map((f) => f.code),
+      'ui_compute doctor findings should match codex_swarm_resources(doctor)',
+    );
 
     const portfolioRes = await client.callTool({
       name: 'ui_portfolio',
@@ -330,7 +363,7 @@ async function main() {
     assert.ok(typeof routeData?.pool === 'string' && routeData.pool.length > 0, 'route should include pool');
     assert.equal(typeof routeData?.allowed, 'boolean', 'route should include boolean allowed');
     assert.ok(typeof routeData?.suggestedPrefix === 'string' && routeData.suggestedPrefix.length > 0, 'route should include suggestedPrefix');
-    console.log('8. Verified unified MCP tools: ui_policy, ui_compute (analytics/budgetGuard/pins), ui_portfolio, and codex_swarm_resources (status/route)');
+    console.log('8. Verified unified MCP tools: ui_policy, ui_compute (analytics/budgetGuard/pins/doctor), ui_portfolio, and codex_swarm_resources (status/route/doctor)');
 
     console.log('9. E2E PASS: Two-surface Agy-Codex-Swarms v1.0.0 architecture verified!');
   } finally {
