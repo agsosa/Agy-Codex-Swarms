@@ -14,6 +14,7 @@ import {
   MAX_MCP_UI_RESPONSE_BYTES,
 } from '../src/server/mcp-server.js';
 import { SwarmOrchestrator } from '../src/server/orchestrator.js';
+import type { PortfolioSyncResult } from '../src/server/portfolio-sync.js';
 import { DEFAULT_CLAUDE_MODELS, DEFAULT_GEMINI_MODELS } from '../src/server/runtime-adapter.js';
 
 function textOf(res: unknown): string {
@@ -434,6 +435,198 @@ test('orchestrator.spawnWorkers auto-enables surgeBonus for PRE_RESET_SURGE buil
     assert.equal(consSpawn.spawned[0].model, 'claude-sonnet-5-6');
     assert.equal(consSpawn.spawned[0].effort, 'medium');
   } finally {
+    await client.close();
+    await server.close();
+    await orch.shutdown();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ui_compute includes doctor consistent with codex_swarm_resources(doctor) and ui_portfolio returns computeHealth + headroomForecast', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-mcp-ui-compute-portfolio-'));
+  const workDir = join(dir, 'repo');
+  const dataDir = join(dir, 'data');
+  const gcpDir = join(dir, 'gcp');
+  const placaDir = join(gcpDir, 'placa');
+  const useDir = join(gcpDir, 'use');
+  const hqDir = join(dir, 'portfolio-hq');
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(placaDir, { recursive: true });
+  mkdirSync(useDir, { recursive: true });
+  mkdirSync(hqDir, { recursive: true });
+
+  const now = new Date();
+  const twoHoursAgo = new Date(now.getTime() - 2 * 3_600_000);
+  const twoHoursYm = `${twoHoursAgo.getFullYear()}-${String(twoHoursAgo.getMonth() + 1).padStart(2, '0')}`;
+  writeFileSync(join(gcpDir, 'state'), '26/12 19:00 none: nobody asks, USD 42.00 this month\n');
+  writeFileSync(join(gcpDir, 'size'), '16\n');
+  writeFileSync(join(gcpDir, 'zone'), 'us-central1-a\n');
+  writeFileSync(join(gcpDir, 'rate'), '0.35\n');
+  writeFileSync(join(placaDir, 'state'), '26/12 19:05 up, USD 42.00 this month\n');
+  writeFileSync(join(placaDir, 'rate'), '0.56\n');
+  writeFileSync(join(useDir, twoHoursYm), `90 ${formatGcpLogStamp(twoHoursAgo)} aethelion 0.56\n`);
+
+  writeFileSync(
+    join(hqDir, 'PORTFOLIO_MANIFEST.json'),
+    JSON.stringify({
+      schema_version: '1.0.0',
+      updated_at: now.toISOString(),
+      owner: 'tester',
+      fronts: [
+        {
+          id: 'bay9',
+          rank: 1,
+          absorption_order: 1,
+          name: 'bay9',
+          category: 'Producto',
+          status: 'ready_to_absorb',
+          migration_label: 'Listo para absorber ya',
+          primary_repo: workDir,
+          owned_scope: ['productos/bay9/**'],
+          external_inflight: { t3_claude_sessions: 0, codex_desktop_threads: 0 },
+          worktree_audit: { source: 'test', total: 1, dirty: 0, ahead_unmerged: 0, highlights: ['clean'] },
+          recommended_swarm: {
+            lead: 'gemini-4-neon (medium)',
+            builders: ['claude-opus-5-6 (medium)'],
+            qa_cross_family: 'gpt-6.3-astra (high)',
+            cheap_discovery: 'claude-haiku-5-5 (low)',
+          },
+          next_action: 'Ready',
+          kickoff_prompt: 'Start bay9',
+        },
+      ],
+    }),
+  );
+
+  const prevHqEnv = process.env.AGY_PORTFOLIO_HQ_DIR;
+  process.env.AGY_PORTFOLIO_HQ_DIR = hqDir;
+
+  const orch = new SwarmOrchestrator({ dataDir, defaultWorkspaceDir: workDir });
+  const isolatedCompute = new ComputeStore(dataDir, {
+    gcpDir,
+    remoteRunCacheDir: join(dir, 'rr'),
+    brieluCacheDir: join(dir, 'brielu'),
+    a3dQueueDir: join(dir, 'a3d'),
+  });
+  const cfg = isolatedCompute.getConfig();
+  isolatedCompute.updateConfig({
+    localPc: { ...cfg.localPc, diskGoalFreeGb: 1 },
+    cloudBudget: {
+      ...cfg.cloudBudget,
+      monthlyCapUsd: 200,
+      hardStopUsd: 190,
+      promoCreditsRemainingUsd: 250,
+      promoCreditsBaselineSpendUsd: 0,
+      promoCreditsSafetyBufferUsd: 10,
+      promoCreditsExpiresAt: '2027-03-11',
+    },
+  });
+  (orch as unknown as { compute: ComputeStore }).compute = isolatedCompute;
+
+  // Populate live quota across all 3 runtimes so headroomForecast is populated in ui_portfolio
+  const nowMs = Date.now();
+  orch.quota.recordGeminiUsageResponse(
+    {
+      groups: [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', window: '5h', remaining_fraction: 0.63, reset_time: new Date(nowMs + 64 * 60_000).toISOString() },
+            { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.12, reset_time: new Date(nowMs + 71 * 60_000).toISOString() },
+          ],
+        },
+      ],
+    },
+    nowMs,
+  );
+  orch.quota.recordSparseNotification(
+    {
+      rateLimits: parseClaudeRateLimitEvent({
+        status: 'allowed',
+        unifiedWindows: {
+          seven_day: { utilization: 0.25, resetsAt: Math.floor(nowMs / 1000) + 3 * 86400, status: 'allowed' },
+        },
+      }),
+    },
+    nowMs,
+  );
+  orch.quota.recordReadResponse(
+    {
+      rateLimits: {
+        limitId: 'codex',
+        limitName: 'Codex',
+        planType: 'pro',
+        primary: { windowDurationMins: 10080, usedPercent: 85, resetsAt: Math.floor(nowMs / 1000) + 4 * 86400 },
+      },
+    },
+    nowMs,
+  );
+
+  const server = createAgyCodexSwarmsMcpServer({ orchestrator: orch });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'test-ui-compute-portfolio', version: '0.1.0' });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  try {
+    // 1) ui_compute returns all existing ComputeSnapshot fields PLUS doctor matching codex_swarm_resources(doctor)
+    const uiComputeRes = await client.callTool({
+      name: 'ui_compute',
+      arguments: { action: 'get' },
+    });
+    assert.equal((uiComputeRes as { isError?: boolean }).isError, undefined);
+    const uiComputeData = (uiComputeRes as {
+      structuredContent?: ComputeSnapshot & { doctor?: ComputeDoctorReport };
+    }).structuredContent!;
+    assert.ok(uiComputeData.config && uiComputeData.cloud && uiComputeData.localPc && uiComputeData.budgetGuard);
+    assert.ok(uiComputeData.analytics && uiComputeData.gcpCpuPins && uiComputeData.poolStatus);
+    assert.ok(uiComputeData.doctor, 'ui_compute should include doctor report');
+    assert.ok(['healthy', 'degraded', 'critical'].includes(uiComputeData.doctor.health));
+    assert.ok(Array.isArray(uiComputeData.doctor.findings));
+    assert.ok(uiComputeData.doctor.findings.some((f) => f.code === 'IDLE_GPU_VM_BURNING'));
+
+    const resDoctor = await client.callTool({
+      name: 'codex_swarm_resources',
+      arguments: { action: 'doctor' },
+    });
+    assert.equal((resDoctor as { isError?: boolean }).isError, undefined);
+    const doctorData = (resDoctor as { structuredContent?: ComputeDoctorReport }).structuredContent!;
+    assert.equal(uiComputeData.doctor.health, doctorData.health);
+    assert.deepEqual(uiComputeData.doctor.burn, doctorData.burn);
+    assert.deepEqual(
+      uiComputeData.doctor.findings.map((f) => f.code),
+      doctorData.findings.map((f) => f.code),
+    );
+
+    // 2) ui_portfolio returns computeHealth and headroomForecast cleanly when quota is present
+    const uiPortfolioRes = await client.callTool({
+      name: 'ui_portfolio',
+      arguments: { refresh: false },
+    });
+    assert.equal((uiPortfolioRes as { isError?: boolean }).isError, undefined);
+    const portfolioData = (uiPortfolioRes as { structuredContent?: PortfolioSyncResult }).structuredContent!;
+    assert.equal(portfolioData.available, true);
+    assert.equal(portfolioData.manifest?.fronts.length, 1);
+
+    assert.ok(portfolioData.computeHealth, 'ui_portfolio should include computeHealth');
+    assert.ok(['healthy', 'degraded', 'critical'].includes(portfolioData.computeHealth.health));
+    assert.equal(typeof portfolioData.computeHealth.activeHourlyBurnUsd, 'number');
+    assert.equal(typeof portfolioData.computeHealth.monthlySpendUsd, 'number');
+    assert.equal(typeof portfolioData.computeHealth.activeLeases, 'number');
+    assert.equal(typeof portfolioData.computeHealth.activeWaiters, 'number');
+
+    assert.ok(portfolioData.headroomForecast, 'ui_portfolio should include headroomForecast when quota is present');
+    assert.equal(portfolioData.headroomForecast.recommendedRuntime, 'gemini');
+    assert.equal(portfolioData.headroomForecast.rankedRuntimes[0], 'gemini');
+    assert.equal(portfolioData.headroomForecast.runtimes.gemini.recommendedAction, 'SURGE_NOW');
+    assert.equal(portfolioData.headroomForecast.runtimes.codex.recommendedAction, 'SWITCH_RUNTIME');
+    assert.ok(portfolioData.headroomForecast.surgeCandidates.includes('gemini'));
+    assert.ok(portfolioData.headroomForecast.avoidRuntimes.includes('codex'));
+  } finally {
+    if (prevHqEnv === undefined) {
+      delete process.env.AGY_PORTFOLIO_HQ_DIR;
+    } else {
+      process.env.AGY_PORTFOLIO_HQ_DIR = prevHqEnv;
+    }
     await client.close();
     await server.close();
     await orch.shutdown();

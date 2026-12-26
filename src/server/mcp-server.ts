@@ -2685,6 +2685,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           refresh: Boolean(args.refresh),
           quota: orchestrator.quota.getSnapshot(),
           policy: orchestrator.getQuotaPolicy(),
+          computeDataDir: orchestrator.store.dataDir,
         });
         return okJson('ok', res as unknown as Record<string, unknown>, MAX_MCP_UI_RESPONSE_BYTES);
       } catch (err) {
@@ -2863,7 +2864,12 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           orchestrator.compute.releaseLease(args.lease_id);
         }
         const snap = orchestrator.compute.getSnapshot();
-        return okJson('ok', snap as unknown as Record<string, unknown>, MAX_MCP_UI_RESPONSE_BYTES);
+        const doctor = buildComputeDoctorReport(snap);
+        return okJson(
+          'ok',
+          { ...(snap as unknown as Record<string, unknown>), doctor },
+          MAX_MCP_UI_RESPONSE_BYTES,
+        );
       } catch (err) {
         return errResult(err);
       }
