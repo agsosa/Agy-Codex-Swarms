@@ -6,6 +6,7 @@
  * Usage:
  *   cc-lease status [--json]
  *   cc-lease doctor [--json]
+ *   cc-lease disk-audit [--json]
  *   cc-lease route <project> [light|heavy-cpu|heavy-gpu|auto] [--json]
  *   cc-lease acquire <pool> --project <id> [--holder <name>] [--tool <name>] [--ttl <sec>] [--wait <sec>]
  *   cc-lease release <leaseId|holder>
@@ -24,6 +25,10 @@ import {
   formatBurnSummaryLine,
   formatComputeDoctorReport,
 } from './compute-analytics.js';
+import {
+  formatDiskHygieneReport,
+  scanDiskHygiene,
+} from './disk-hygiene.js';
 
 function usage(): never {
   console.error(
@@ -32,6 +37,7 @@ function usage(): never {
       'Usage:',
       '  cc-lease status [--json]',
       '  cc-lease doctor [--json]',
+      '  cc-lease disk-audit [--json]',
       '  cc-lease route <project> [light|heavy-cpu|heavy-gpu|auto] [--json]',
       `  cc-lease acquire <pool> --project <id> [--holder <name>] [--tool <name>] [--ttl 1800] [--wait 0]`,
       '  cc-lease release <leaseId|holder>',
@@ -203,6 +209,17 @@ async function main() {
       return;
     }
     console.log(formatComputeDoctorReport(report));
+    return;
+  }
+
+  if (sub === 'disk-audit') {
+    const goalFreeGb = store.getConfig().localPc.diskGoalFreeGb;
+    const report = scanDiskHygiene({ goalFreeGb });
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(formatDiskHygieneReport(report));
     return;
   }
 
