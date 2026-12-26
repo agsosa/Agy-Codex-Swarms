@@ -210,10 +210,11 @@ export function renderResourcesTabHtml(s: ResourcesViewState): string {
     )
     .join('');
 
-  const cliExample = `cc-lease status
-cc-lease route bay9 heavy-cpu
-cc-lease run gcp-cpu --project bay9 -- remote-run /home/agsos/repos/kernel 'dotnet test'
-cc-lease run local-build --project bay9 -- npm test`;
+  const cliExample = `cc-run bay9 heavy-cpu --repo /home/agsos/repos/kernel -- dotnet test
+cc-run mmorpg-assets-3d heavy-gpu --traer out/renders --repo /home/agsos/.gemini/antigravity/scratch/aethelion-hq -- <cmd>
+cc-run brielu heavy-cpu --repo /home/agsos/repos/brielu -- npm test
+cc-run bay9 light -- npm test
+cc-lease status`;
 
   return `
     <div class="set-wrap">
@@ -226,7 +227,7 @@ cc-lease run local-build --project bay9 -- npm test`;
           <div class="text-xs muted">
             Telemetría: <span class="mono">${esc(fmtIsoShort(snap.capturedAt))}</span> ·
             Config: <code class="mono">${esc(snap.filePath)}</code> ·
-            Compartido por <strong>Antigravity</strong>, <strong>T3 Code</strong> y <strong>Codex Desktop</strong> vía <code>cc-lease</code>.
+            Compartido por <strong>Antigravity</strong>, <strong>T3 Code</strong> y <strong>Codex Desktop</strong> vía <code>cc-run</code> y <code>cc-lease</code>.
           </div>
         </div>
         <div class="pf-toolbar-actions">
@@ -417,7 +418,7 @@ cc-lease run local-build --project bay9 -- npm test`;
       <!-- Cross-tool CLI quick reference -->
       <section class="pf-box">
         <div class="pf-box-head">
-          <span class="pf-box-label" style="margin:0;">Uso unificado desde Antigravity, T3 Code y Codex Desktop (<code>cc-lease</code>)</span>
+          <span class="pf-box-label" style="margin:0;">Uso unificado desde Antigravity, T3 Code y Codex Desktop (<code>cc-run</code> + <code>cc-lease</code>)</span>
           <button type="button" class="btn btn-ghost btn-sm" data-copy-text="${esc(cliExample)}">Copiar comandos</button>
         </div>
         <pre class="pf-code mono text-xs">${esc(cliExample)}</pre>

@@ -241,7 +241,7 @@ export function renderManualTabHtml(): string {
             </div>
             <div class="man-feature-row">
               <button type="button" class="man-tab-jump" data-center-view="resources">Resources</button>
-              <span class="text-xs">Telemetría en vivo de tu PC + Google Cloud CPU/L4 + VPS, presupuestos, leases globales (<code>cc-lease</code>) y asignación editable por proyecto (<code>compute.json</code>).</span>
+              <span class="text-xs">Telemetría en vivo de tu PC + Google Cloud CPU/L4 + VPS, presupuestos, runner unificado con cgroups (<code>cc-run</code>), leases globales (<code>cc-lease</code>) y asignación editable por proyecto (<code>compute.json</code>).</span>
             </div>
             <div class="man-feature-row">
               <button type="button" class="man-tab-jump" data-center-view="settings">Settings</button>

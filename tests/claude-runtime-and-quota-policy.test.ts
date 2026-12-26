@@ -21,6 +21,7 @@ import {
 import { loadOrSyncPortfolio } from '../src/server/portfolio-sync.js';
 import { PolicyStore } from '../src/server/policy-store.js';
 import { ComputeStore } from '../src/server/compute-store.js';
+import { buildExecutionPlan, parseCcRunArgs } from '../src/server/cc-run-cli.js';
 import { SwarmOrchestrator } from '../src/server/orchestrator.js';
 import { QuotaTracker } from '../src/server/quota-tracker.js';
 import {
@@ -1076,6 +1077,114 @@ test('ComputeStore manages compute.json, reads live GCP state/spend, enforces gl
     // Reload from disk to prove persistence
     const reloaded = new ComputeStore(join(dir, 'data'), { gcpDir });
     assert.equal(reloaded.getConfig().projects.find((p) => p.id === 'bay9')?.cloudPaused, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cc-run parses both `--` and `<repo> <cmd>` syntax and builds bounded local cgroup & cloud plans', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-cc-run-test-'));
+  const fakeHome = join(dir, 'home');
+  const brieluDir = join(fakeHome, '.cache', 'brielu-v3');
+  mkdirSync(brieluDir, { recursive: true });
+  writeFileSync(join(brieluDir, 'remoto.sh'), '#!/bin/bash\n');
+  try {
+    const store = new ComputeStore(join(dir, 'data'), { gcpDir: join(dir, 'gcp') });
+    const config = store.getConfig();
+
+    // 1) Brielu heavy-cpu routes to remoto.sh when available
+    const brieluParsed = parseCcRunArgs(
+      ['brielu', 'heavy-cpu', '--repo', '/repos/brielu', '--', 'npm', 'test'],
+      '/tmp',
+    );
+    const brieluPlan = buildExecutionPlan({
+      parsed: brieluParsed,
+      recommendation: store.recommendRoute('brielu', 'heavy-cpu'),
+      config,
+      homeDir: fakeHome,
+    });
+    assert.equal(brieluPlan.target, 'gcp-cpu');
+    assert.equal(brieluPlan.pool, 'gcp-cpu');
+    assert.equal(brieluPlan.bin, join(fakeHome, '.cache', 'brielu-v3', 'remoto.sh'));
+    assert.deepEqual(brieluPlan.args, ['/repos/brielu', 'npm test']);
+
+    // 2) Aethelion heavy-gpu routes to remote-run --placa, forwards --traer, and warns when --traer is omitted
+    const aethWithTraer = parseCcRunArgs(
+      ['mmorpg-assets-3d', 'heavy-gpu', '--traer', 'out/renders/', '--repo', '/repos/aeth', '--', 'python', 'render.py'],
+      '/tmp',
+    );
+    const aethPlan = buildExecutionPlan({
+      parsed: aethWithTraer,
+      recommendation: store.recommendRoute('mmorpg-assets-3d', 'heavy-gpu'),
+      config,
+      homeDir: fakeHome,
+    });
+    assert.equal(aethPlan.target, 'gcp-gpu');
+    assert.equal(aethPlan.pool, 'gcp-gpu');
+    assert.equal(aethPlan.bin, join(fakeHome, '.local', 'bin', 'remote-run'));
+    assert.deepEqual(aethPlan.args, ['--placa', '--traer', 'out/renders', '/repos/aeth', 'python render.py']);
+    assert.equal(aethPlan.warnings.some((w) => w.includes('sin --traer')), false);
+
+    const aethNoTraer = parseCcRunArgs(
+      ['mmorpg-assets-3d', 'heavy-gpu', '/repos/aeth', 'python render.py'],
+      '/tmp',
+    );
+    const aethNoTraerPlan = buildExecutionPlan({
+      parsed: aethNoTraer,
+      recommendation: store.recommendRoute('mmorpg-assets-3d', 'heavy-gpu'),
+      config,
+      homeDir: fakeHome,
+    });
+    assert.equal(aethNoTraerPlan.warnings.some((w) => w.includes('sin --traer')), true);
+
+    // 3) Forced VPS target dispatches to remote-run --vps (compat `<repo> '<cmd>'` syntax)
+    const vpsParsed = parseCcRunArgs(
+      ['bay9', 'heavy-cpu', '--target', 'vps', '/repos/kernel', 'dotnet test'],
+      '/tmp',
+    );
+    const vpsPlan = buildExecutionPlan({
+      parsed: vpsParsed,
+      recommendation: store.recommendRoute('bay9', 'heavy-cpu'),
+      config,
+      homeDir: fakeHome,
+    });
+    assert.equal(vpsPlan.target, 'vps');
+    assert.equal(vpsPlan.pool, 'vps');
+    assert.deepEqual(vpsPlan.args, ['--vps', '/repos/kernel', 'dotnet test']);
+
+    // 4) Local execution wraps in systemd-run user cgroup with project CPU%/RAM caps and SwapMax=0
+    const localParsed = parseCcRunArgs(
+      ['bay9', 'light', '--target', 'local', '--repo', '/repos/kernel', '--', 'npm', 'test'],
+      '/tmp',
+    );
+    const localPlan = buildExecutionPlan({
+      parsed: localParsed,
+      recommendation: store.recommendRoute('bay9', 'light'),
+      config,
+      homeDir: fakeHome,
+      systemdAvailable: true,
+    });
+    assert.equal(localPlan.target, 'local');
+    assert.equal(localPlan.pool, 'local-build');
+    assert.equal(localPlan.bin, '/usr/bin/systemd-run');
+    assert.ok(localPlan.args.includes('CPUQuota=400%'));
+    assert.ok(localPlan.args.includes('MemoryMax=6G'));
+    assert.ok(localPlan.args.includes('MemorySwapMax=0'));
+    assert.ok(localPlan.args.includes('OOMPolicy=continue'));
+    assert.equal(localPlan.cgroup?.enabled, true);
+
+    // 5) Fallback to nice -n 10 when systemd user bus is unavailable
+    const fallbackPlan = buildExecutionPlan({
+      parsed: localParsed,
+      recommendation: store.recommendRoute('bay9', 'light'),
+      config,
+      homeDir: fakeHome,
+      systemdAvailable: false,
+    });
+    assert.equal(fallbackPlan.bin, '/usr/bin/nice');
+    assert.deepEqual(fallbackPlan.args, ['-n', '10', 'npm', 'test']);
+    assert.equal(fallbackPlan.cgroup?.enabled, false);
+    assert.ok(fallbackPlan.warnings.some((w) => w.includes('nice -n 10')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

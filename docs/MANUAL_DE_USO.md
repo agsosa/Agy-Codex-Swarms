@@ -12,12 +12,14 @@ Guía rápida y directa para trabajar día a día desde **Antigravity** usando t
 2. **Reiniciá Antigravity** (o recargá plugins) y verificá que **Agy-Codex-Swarms** esté habilitado.
 3. Tenés dos superficies nativas:
    - **Panel lateral por chat (`Codex Swarm`)**: Board con canales (`#main`, `#leads`, `#<team>`, `#overseer`), Members, Progress Reports (imágenes/videos), Inspector con diffs y Grafo Neural.
-   - **Barra izquierda (`Command Center`)**: Vista global con **5 pestañas**:
-     1. **Fleet**: tarjetas de todos los swarms, aprobaciones globales (Codex y Claude) y drawer lateral.
+   - **Barra izquierda (`Command Center`)**: Vista global con **7 pestañas**:
+     1. **Fleet**: tarjetas de todos los swarms, selector `Guard`, aprobaciones globales (Codex y Claude) y drawer lateral.
      2. **Global Graph**: mapa neuronal de la flota con emblemas simples, dobles (`codex+claude`, `gemini+claude`, `codex+gemini`) y triples (`all3`).
      3. **Usage & Drain**: telemetría unificada 7d + 5h de Codex, Gemini y Claude (con botón **Refresh** on-demand).
-     4. **Portfolio**: Mapa Maestro de tus 5 frentes en modo coexistencia pasiva con botón **↻ Re-escanear en vivo** (100% read-only).
-     5. **Manual**: guía operativa y recetas copiables en 1 click.
+     4. **Portfolio**: Mapa Maestro de tus 5 frentes con botón **↻ Re-escanear en vivo** (100% read-only).
+     5. **Resources**: telemetría en vivo de PC Local + Google Cloud CPU/L4 + VPS, leases globales (`cc-lease`), runner unificado con cgroups (`cc-run`) y editor en vivo de `compute.json`.
+     6. **Settings**: editor en vivo de bandas de cuota, `budget_guard` por defecto, prioridad de runtimes y matrices de modelos (`policy.json`).
+     7. **Manual**: guía operativa y recetas copiables en 1 click.
 
 ---
 
@@ -60,7 +62,7 @@ Activá el guardrail en `codex_swarm_init(budget_guard="warn" | "enforce")` o en
 - **No matar turnos en vuelo:** nunca cierres procesos activos de T3 Code ni Codex Desktop mientras trabajan. Consultá primero **Command Center → Portfolio → ↻ Re-escanear en vivo**.
 - **Worktrees aislados:** los worktrees de este sistema usan ramas `agy-codex-swarms/<swarm>/<worker>` y no pisan `~/.t3/worktrees`.
 - **Fravega separado:** mantené `~/hubs/fravega` y `~/Github Repos` 100% aparte de tus 5 frentes personales.
-- **Workloads pesados (UE5 / GPU / bakes):** seguí usando `remote-run` para no cargar tu máquina local.
+- **Cómputo global unificado (`cc-run` + `cc-lease`):** usá `~/.local/bin/cc-run <proyecto> <light|heavy-cpu|heavy-gpu|auto> [--traer <ruta>] [--repo <dir>] -- <cmd...>` desde Antigravity, T3 Code o Codex Desktop. Respeta `compute.json` (10 vCPU `0-9` Brielu, 6 vCPU `10-15` Aethelion/resto, L4 exclusiva con `--traer`, tope compartido USD 200 solo créditos promocionales y cgroups `systemd-run` con `MemorySwapMax=0` en la PC local).
 
 ---
 

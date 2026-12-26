@@ -113,6 +113,7 @@ function installPlugin() {
     ['dist/server/worktree-worker.mjs'],
     ['dist/server/portfolio-sync.mjs'],
     ['dist/server/cc-lease-cli.mjs'],
+    ['dist/server/cc-run-cli.mjs'],
     ['dist/ui/center.html'],
     ['dist/sidecar/index.html', 'sidecars/board/index.html'],
     ['dist/sidecar/styles.css', 'sidecars/board/styles.css'],

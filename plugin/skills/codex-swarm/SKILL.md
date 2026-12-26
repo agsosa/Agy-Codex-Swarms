@@ -16,7 +16,7 @@ You are `@coordinator` (Gemini), the Root of this swarm. Use the `agy-codex-swar
 ## Two-Surface UI Model
 
 - Open [Codex Swarm](sidecar://agy-codex-swarms/board/) for Board channel tabs, the Members org tree, Inspector diffs, Progress Reports, and the Graph of nested teams and docked overseers.
-- **Global Left-Sidebar Tab (`Command Center`):** Fleet-level Command Center across *all* conversations — **Fleet** cards & global Approvals Inbox (supporting both Codex and Claude interactive approvals), **Global Graph** (Fleet Map & Grid with 2-way and 3-way mixed-runtime emblems), **Usage & Drain** (unified Codex + Gemini + Claude 7d & 5h telemetry with on-demand Claude refresh), **Portfolio** (read-only Portfolio HQ & live rescan), and **Manual** (in-app usage guide & copyable recipes).
+- **Global Left-Sidebar Tab (`Command Center`):** Fleet-level Command Center across *all* conversations — **Fleet** cards & global Approvals Inbox (supporting both Codex and Claude interactive approvals), **Global Graph** (Fleet Map & Grid with 2-way and 3-way mixed-runtime emblems), **Usage & Drain** (unified Codex + Gemini + Claude 7d & 5h telemetry with on-demand Claude refresh), **Portfolio** (read-only Portfolio HQ & live rescan), **Resources** (live PC + GCP CPU/L4 + VPS telemetry, cross-tool leases & per-project `compute.json` editor), **Settings** (live `policy.json` thresholds & tier matrices), and **Manual** (in-app usage guide & copyable recipes).
 
 ## Workflow
 
@@ -71,7 +71,7 @@ Call `codex_swarm_add` (or `codex_swarm_add(batch: [...])`) for each member or s
 - **File ownership:** Set `owned_files: ["src/api/**", "tests/api*.ts"]` per writer and `ownership_mode: "block"` when strict isolation is required.
 - **Dependencies:** `share_deps` defaults to `junction` (symlinks/bridges git-ignored `node_modules`) with `node_path` fallback and `share_paths` for extra caches/assets.
 - **Pinned Contracts:** Use `codex_swarm_control(action="pin_contract", title="...", content="...", contract_id="...")` — version increments auto-propagate to existing workers on their next wakeup.
-- **Shared resources:** Workers acquire FIFO leases with `swarm_lock({ name: "dev-server" })` (e.g., GPU, dev server, ports) and release on completion or turn end.
+- **Shared resources & global compute:** Within a swarm, workers acquire FIFO leases with `swarm_lock({ name: "dev-server" })`. Across *all* projects and tools (Antigravity, T3 Code, Codex Desktop), inspect live PC/GCP/VPS budgets with `codex_swarm_resources` (or `cc-lease status`) and launch heavy or local-bounded commands via `~/.local/bin/cc-run <project> <light|heavy-cpu|heavy-gpu|auto> [--traer <relpath>] [--repo <dir>] -- <cmd...>` (enforcing `compute.json` leases, `systemd-run` cgroup caps on local PC, GCP CPU pinning `0-9` / `10-15`, exclusive L4 GPU on-demand, and the shared USD 200 credits-only budget cap).
 - **Worker-proposed splits:** Workers call `swarm_propose_split` with disjoint slices (supporting `fork_from_self` on Codex and Claude via `--fork-session`). Approve with `codex_swarm_control(action="approve_split", proposal_id="...")`.
 
 ### 5. Park Reactively (Do Not Busy-Poll)
