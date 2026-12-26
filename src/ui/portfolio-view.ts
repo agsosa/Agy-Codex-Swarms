@@ -1,6 +1,20 @@
-import type { PortfolioFrontManifest, PortfolioSyncResult } from '../server/portfolio-sync.js';
+import type { PortfolioFrontManifest, PortfolioSyncResult, SharedComputePolicy } from '../server/portfolio-sync.js';
 
-export type PortfolioFilter = 'all' | 'ready_to_absorb' | 'triage_worktrees' | 'coexist_inflight';
+export type PortfolioFilter = 'all' | 'ready_to_absorb' | 'triage_worktrees' | 'coexist_inflight' | 'absorbed';
+
+export interface VerifiedBillingSnapshot {
+  observed_at?: string | null;
+  credits_remaining_usd?: number | null;
+  credits_expire_date?: string | null;
+  compute_engine_net_usd?: number | null;
+  uncovered_spend_usd?: number | null;
+  uncovered_source?: string | null;
+  pending_checks?: string[];
+}
+
+type SharedComputePolicyWithBilling = SharedComputePolicy & {
+  verified_billing_snapshot?: VerifiedBillingSnapshot | null;
+};
 
 export interface PortfolioViewState {
   loading: boolean;
@@ -29,7 +43,103 @@ function esc(str: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function fmtUsd(val: number): string {
+  return `USD ${val.toFixed(2)}`;
+}
+
+function quoteShellArg(val: string): string {
+  return /\s/.test(val) ? `"${val}"` : val;
+}
+
+interface CcRunEntry {
+  label: string;
+  badgeCls: string;
+  cmd: string;
+}
+
+function buildCcRunEntries(front: PortfolioFrontManifest): CcRunEntry[] {
+  const id = quoteShellArg(front.id);
+  const repo = quoteShellArg(front.primary_repo);
+  const entries: CcRunEntry[] = [
+    {
+      label: 'GCP CPU',
+      badgeCls: 'pf-badge-info',
+      cmd: `cc-run ${id} heavy-cpu --repo ${repo} -- <cmd>`,
+    },
+  ];
+  if (front.id === 'mmorpg-assets-3d') {
+    entries.push({
+      label: 'GPU L4 · --traer',
+      badgeCls: 'pf-badge-surge',
+      cmd: `cc-run ${id} heavy-gpu --traer out/renders --repo ${repo} -- <cmd>`,
+    });
+  }
+  entries.push({
+    label: 'PC Local',
+    badgeCls: 'pf-badge-ok',
+    cmd: `cc-run ${id} light --repo ${repo} -- <cmd>`,
+  });
+  return entries;
+}
+
+function renderVerifiedBillingHtml(billing?: VerifiedBillingSnapshot | null): string {
+  if (!billing || typeof billing !== 'object') return '';
+  const metrics: string[] = [];
+  if (typeof billing.credits_remaining_usd === 'number' && Number.isFinite(billing.credits_remaining_usd)) {
+    const cls = billing.credits_remaining_usd > 50 ? ' is-ok' : ' is-warn';
+    metrics.push(`<span class="pf-metric${cls}">Créditos restantes: ${esc(fmtUsd(billing.credits_remaining_usd))}</span>`);
+  }
+  if (billing.credits_expire_date) {
+    metrics.push(`<span class="pf-metric">Vence: ${esc(billing.credits_expire_date)}</span>`);
+  }
+  if (typeof billing.compute_engine_net_usd === 'number' && Number.isFinite(billing.compute_engine_net_usd)) {
+    const cls = billing.compute_engine_net_usd <= 0 ? ' is-ok' : ' is-warn';
+    metrics.push(`<span class="pf-metric${cls}">Compute Engine neto: ${esc(fmtUsd(billing.compute_engine_net_usd))}</span>`);
+  }
+
+  const hasUncoveredAmount =
+    typeof billing.uncovered_spend_usd === 'number' && Number.isFinite(billing.uncovered_spend_usd);
+  const hasUncoveredSource = typeof billing.uncovered_source === 'string' && billing.uncovered_source.trim().length > 0;
+  const showUncovered = (hasUncoveredAmount && (billing.uncovered_spend_usd as number) > 0) || hasUncoveredSource;
+  const uncoveredHtml = showUncovered
+    ? `<div class="pf-billing-note text-xs">
+          <strong>Gasto fuera de créditos:</strong>
+          ${hasUncoveredAmount ? `<span class="mono">${esc(fmtUsd(billing.uncovered_spend_usd as number))}</span>` : ''}
+          ${hasUncoveredAmount && hasUncoveredSource ? ' · ' : ''}
+          ${hasUncoveredSource ? `<span>${esc(billing.uncovered_source as string)}</span>` : ''}
+        </div>`
+    : '';
+
+  const checks = Array.isArray(billing.pending_checks)
+    ? billing.pending_checks.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+    : [];
+  const checksHtml =
+    checks.length > 0
+      ? `<div class="pf-billing-checks">
+          <div class="pf-box-label" style="margin-bottom:5px;">Verificaciones pendientes</div>
+          <div class="pf-tags">
+            ${checks.map((c) => `<span class="pf-tag pf-tag-warn">${esc(c)}</span>`).join('')}
+          </div>
+        </div>`
+      : '';
+
+  if (metrics.length === 0 && !uncoveredHtml && !checksHtml) return '';
+
+  return `
+    <div class="pf-billing-panel">
+      <div class="pf-billing-head">
+        <span class="pf-box-label" style="margin:0;">Snapshot de Billing verificado</span>
+        ${billing.observed_at ? `<span class="mono text-xs muted">verificado ${esc(billing.observed_at)}</span>` : ''}
+      </div>
+      ${metrics.length > 0 ? `<div class="pf-front-metrics mono text-xs">${metrics.join('')}</div>` : ''}
+      ${uncoveredHtml}
+      ${checksHtml}
+    </div>
+  `;
 }
 
 function statusMeta(status: PortfolioFrontManifest['status']): { cls: string; short: string } {
@@ -107,6 +217,7 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
     allFronts[0] ??
     null;
 
+  const absorbedCount = allFronts.filter((f) => f.status === 'absorbed').length;
   const readyCount = allFronts.filter((f) => f.status === 'ready_to_absorb').length;
   const triageCount = allFronts.filter((f) => f.status === 'triage_worktrees').length;
   const inflightFrontCount = allFronts.filter((f) => f.status === 'coexist_inflight' || f.status === 'coexist_smart').length;
@@ -172,6 +283,8 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
         const activeDetails = selected.external_inflight?.active_details ?? [];
         const builders = selected.recommended_swarm?.builders ?? [];
         const highlights = selected.worktree_audit?.highlights ?? [];
+        const ccRunEntries = buildCcRunEntries(selected);
+        const ccRunBlock = ccRunEntries.map((e) => e.cmd).join('\n');
         return `
           <div class="pf-detail-card">
             <div class="pf-detail-head">
@@ -243,6 +356,26 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
 
             <div class="pf-box">
               <div class="pf-box-head">
+                <span class="pf-box-label" style="margin:0;">Despacho seguro con Compute Broker (<code>cc-run</code>)</span>
+                <button type="button" class="btn btn-ghost btn-sm" data-copy-text="${esc(ccRunBlock)}">Copiar comandos</button>
+              </div>
+              <div class="pf-ccrun-list">
+                ${ccRunEntries
+                  .map(
+                    (entry) => `
+                    <div class="pf-ccrun-row">
+                      <span class="pf-badge ${entry.badgeCls}">${esc(entry.label)}</span>
+                      <code class="pf-ccrun-cmd mono text-xs">${esc(entry.cmd)}</code>
+                      <button type="button" class="btn btn-ghost btn-sm" data-copy-text="${esc(entry.cmd)}">Copiar</button>
+                    </div>
+                  `,
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            <div class="pf-box">
+              <div class="pf-box-head">
                 <span class="pf-box-label" style="margin:0;">Prompt de arranque (para cuando decidas absorber)</span>
                 <button type="button" class="btn btn-ghost btn-sm" data-copy-text="${esc(selected.kickoff_prompt)}">Copiar</button>
               </div>
@@ -253,7 +386,8 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
       })()
     : `<div class="pf-empty">Seleccioná un frente de la lista.</div>`;
 
-  const cp = manifest.guardrails?.shared_compute_policy;
+  const cp = manifest.guardrails?.shared_compute_policy as SharedComputePolicyWithBilling | undefined;
+  const billing = cp?.verified_billing_snapshot ?? null;
   const sep = manifest.guardrails?.separate_work_context;
 
   return `
@@ -282,7 +416,7 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
         <div class="pf-kpi">
           <span class="kpi-label">Frentes totales</span>
           <strong class="kpi-val">${allFronts.length}</strong>
-          <span class="text-xs muted">${readyCount} listos · ${triageCount} triage · ${inflightFrontCount} en vuelo</span>
+          <span class="text-xs muted">${absorbedCount > 0 ? `${absorbedCount} absorbidos · ` : ''}${readyCount} listos · ${triageCount} triage · ${inflightFrontCount} en vuelo</span>
         </div>
         <div class="pf-kpi">
           <span class="kpi-label">Sesiones externas activas</span>
@@ -297,7 +431,7 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
         <div class="pf-kpi">
           <span class="kpi-label">Tope nube compartido</span>
           <strong class="kpi-val mono" style="font-size:16px;">${cp ? `USD ${cp.monthly_budget_cap_usd}/mes` : 'Coexistencia'}</strong>
-          <span class="text-xs muted">${cp ? `${cp.cpu_vm_total_vcpu} vCPU CPU + ${cp.gpu_reserved_vcpu} vCPU GPU · solo créditos` : 'Absorción pausada por decisión tuya'}</span>
+          <span class="text-xs muted">${cp ? `${cp.cpu_vm_total_vcpu} vCPU CPU + ${cp.gpu_reserved_vcpu} vCPU GPU · ${typeof billing?.credits_remaining_usd === 'number' && Number.isFinite(billing.credits_remaining_usd) ? `${esc(fmtUsd(billing.credits_remaining_usd))} créd.` : 'solo créditos'}` : 'Absorción pausada por decisión tuya'}</span>
         </div>
       </div>
 
@@ -306,6 +440,7 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
       <div class="pf-filter-row">
         <div class="filter-pills" role="tablist" aria-label="Filtrar frentes del portfolio">
           <button type="button" class="filter-pill${s.filter === 'all' ? ' active' : ''}" data-portfolio-filter="all">Todos <span class="cnt">${allFronts.length}</span></button>
+          <button type="button" class="filter-pill${s.filter === 'absorbed' ? ' active' : ''}" data-portfolio-filter="absorbed">Absorbidos <span class="cnt">${absorbedCount}</span></button>
           <button type="button" class="filter-pill${s.filter === 'ready_to_absorb' ? ' active' : ''}" data-portfolio-filter="ready_to_absorb">Listos ya <span class="cnt">${readyCount}</span></button>
           <button type="button" class="filter-pill${s.filter === 'triage_worktrees' ? ' active' : ''}" data-portfolio-filter="triage_worktrees">Triage <span class="cnt">${triageCount}</span></button>
           <button type="button" class="filter-pill${s.filter === 'coexist_inflight' ? ' active' : ''}" data-portfolio-filter="coexist_inflight">En vuelo T3 <span class="cnt">${inflightFrontCount}</span></button>
@@ -327,6 +462,7 @@ export function renderPortfolioTabHtml(s: PortfolioViewState): string {
                 <span class="pf-metric is-warn">Tope: USD ${cp.monthly_budget_cap_usd}/mes (solo créditos)</span>
               </div>
               <div class="text-xs muted">${esc(cp.gpu_plan)} · ${esc(cp.funding_rule)} ${esc(cp.safety_rule)}</div>
+              ${renderVerifiedBillingHtml(billing)}
             </div>`
           : ''
       }
