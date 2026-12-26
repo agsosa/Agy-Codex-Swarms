@@ -13,6 +13,7 @@ import { ensureImageThumbnailAsync } from './artifact-media.js';
 import { inferArtifactKind, isReservedChannel } from './board-store.js';
 import { SwarmOrchestrator } from './orchestrator.js';
 import { formatQuotaPostureLines } from './quota-policy.js';
+import { loadOrSyncPortfolio } from './portfolio-sync.js';
 import { assertNoUnknownKeys } from './schema-strict.js';
 import type { BoardMessage, SwarmArtifact, SwarmMember, SwarmSnapshot, WorkerEvent } from './types.js';
 import type { WorktreeDiffResult } from './worktree-manager.js';
@@ -48,12 +49,26 @@ type StatusOptions = { include_killed?: boolean; include_other_swarms?: boolean;
 const scopedSnapshot = { tail: 5, includeMemberStates: false, includeOtherSwarms: false, compactSwarms: true };
 const leadsOnly = z.boolean().optional().describe('Only main, leads, overseer and @coordinator or @all mentions (default false).');
 const runtime = z.enum(['codex', 'gemini', 'claude']);
+const spawnRuntime = z.enum(['codex', 'gemini', 'claude', 'auto']);
+const budgetGuard = z.enum(['off', 'warn', 'enforce']);
+const modelTier = z.enum(['cheap', 'builder', 'top']);
+const priorityMode = z.enum(['p0', 'normal']);
+const crossFamilyReviewSchema = strictInput({
+  enabled: z.boolean().optional().describe('Enable blind independent cross-family review before completion passes.'),
+  runtime: z.enum(['codex', 'gemini', 'claude', 'auto_other']).optional().describe('Reviewer runtime (must differ from worker runtime; default "auto_other").'),
+  model: z.string().optional().describe('Optional explicit reviewer model ID.'),
+  effort: z.string().optional().describe('Optional reviewer reasoning effort.'),
+  rubric: z.string().optional().describe('Custom acceptance rubric for the blind cross-family reviewer.'),
+  include_artifacts: z.boolean().optional().describe('Include worker artifacts/images in the review packet (default true).'),
+  timeout_seconds: z.number().int().min(15).max(240).optional().describe('Timeout in seconds for cross-family review (default 90, max 240).'),
+});
 const completionGateSchema = strictInput({
   require_artifact: z.boolean().optional(),
   required_tags: z.array(z.string()).optional(),
   visual_checklist: z.string().optional(),
   verify_command: z.string().optional().describe('Shell command run automatically in the worker cwd before completion passes (auto-retries worker on non-zero exit).'),
   verify_timeout_seconds: z.number().int().min(5).max(300).optional().describe('Timeout in seconds for verify_command (default 90, max 300).'),
+  cross_family_review: crossFamilyReviewSchema.optional().describe('Run a blind 1-shot review on a distinct model family before completion passes.'),
   max_retries: z.number().int().min(0).max(5).optional(),
 });
 
@@ -65,6 +80,19 @@ function gateFromInput(g?: z.infer<typeof completionGateSchema>) {
     visualChecklist: g.visual_checklist,
     verifyCommand: g.verify_command,
     verifyTimeoutSeconds: g.verify_timeout_seconds,
+    ...(g.cross_family_review
+      ? {
+          crossFamilyReview: {
+            enabled: g.cross_family_review.enabled ?? true,
+            runtime: g.cross_family_review.runtime,
+            model: g.cross_family_review.model,
+            effort: g.cross_family_review.effort,
+            rubric: g.cross_family_review.rubric,
+            includeArtifacts: g.cross_family_review.include_artifacts,
+            timeoutSeconds: g.cross_family_review.timeout_seconds,
+          },
+        }
+      : {}),
     maxRetries: g.max_retries,
   };
 }
@@ -85,7 +113,10 @@ const batchWorkerSchema = strictInput({
   brief: z.string().describe('Clear assignment for this worker.'),
   focus: z.string().optional(),
   role: z.string().optional(),
-  runtime: runtime.optional(),
+  runtime: spawnRuntime.optional(),
+  model_tier: modelTier.optional(),
+  budget_guard: budgetGuard.optional(),
+  priority: priorityMode.optional(),
   tier: z.enum(['sub_orchestrator', 'worker', 'overseer']).optional(),
   parent: z.string().optional(),
   overseer_mode: overseerMode.optional(),
@@ -880,10 +911,10 @@ export function createAgyCodexSwarmsMcpServer(opts: {
   // =========================================================================
   registerAppResource(
     server,
-    'Codex Swarms Command Center',
+    'Command Center',
     CENTER_APP_URI,
     {
-      description: 'Global sidebar command center monitoring all active and recent Codex swarms across Antigravity conversations.',
+      description: 'Global sidebar Command Center monitoring all active and recent swarms, cross-swarm approvals, fleet quota, Portfolio HQ, and user manual.',
       mimeType: RESOURCE_MIME_TYPE,
       _meta: {
         ui: {
@@ -916,9 +947,9 @@ export function createAgyCodexSwarmsMcpServer(opts: {
   server.registerTool(
     'codex_swarm_center',
     {
-      title: 'Codex Swarms',
+      title: 'Command Center',
       description:
-        'Open the global Codex Swarms Command Center showing all active/recent swarms, cross-swarm approvals, and fleet worker health across conversations.',
+        'Open the global Command Center showing all active/recent swarms, cross-swarm approvals, fleet worker health, Portfolio HQ, and usage manual across conversations.',
       inputSchema: strictInput({
         swarm_id: z.string().optional().describe('Optional swarm ID to inspect in the center drawer.'),
       }),
@@ -928,7 +959,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           resourceUri: CENTER_APP_URI,
         },
         'com.google.antigravity/ui': {
-          entrypoints: [{ type: 'global', title: 'Codex Swarms' }],
+          entrypoints: [{ type: 'global', title: 'Command Center' }],
         },
       },
     },
@@ -1051,8 +1082,9 @@ export function createAgyCodexSwarmsMcpServer(opts: {
         conversation_title: z
           .string()
           .optional()
-          .describe('Optional short label for this orchestrator chat shown in the global Codex Swarms center.'),
+          .describe('Optional short label for this orchestrator chat shown in the global Command Center.'),
         hierarchy: hierarchy.optional().describe('Enable team channels and set delegation budgets.'),
+        budget_guard: budgetGuard.optional().describe('Quota guardrail mode for spawns: "off" (default), "warn" (emit posture warnings), or "enforce" (auto-reroute / cap CONSERVATION_MODE / freeze CRITICAL_SURVIVAL_MODE).'),
         auto_compact: z.boolean().optional().describe('Optional early 78% between-turn compaction trigger (default false; Codex and agy already run native auto-compaction).'),
         share_deps: shareDeps.optional().describe('Worktree dependency bridging: "junction" (default, bridges root & monorepo node_modules + .venv), "node_path", or "none".'),
         share_paths: z.array(z.string()).optional().describe('Optional extra relative directories (e.g. read-only assets, dist caches, .venv) to junction into isolated worktrees.'),
@@ -1074,6 +1106,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
         if (!orchestrator.codex.isConnected()) await orchestrator.ensureCodexReady().catch(() => {});
         const swarm = orchestrator.initSwarm({
           hierarchy: args.hierarchy ? policyFromInput(args.hierarchy) : undefined,
+          budgetGuard: args.budget_guard,
           autoCompact: args.auto_compact,
           shareDeps: args.share_deps,
           sharePaths: args.share_paths,
@@ -1107,11 +1140,14 @@ export function createAgyCodexSwarmsMcpServer(opts: {
   server.registerTool(
     'codex_swarm_add',
     {
-      title: 'Add Codex or Gemini Workers',
+      title: 'Add Codex, Gemini or Claude Workers',
       description:
-        'Spawn one worker, a sharded set (n/tasks), or a heterogeneous wave (batch: [...]) in parallel, post their briefs on the board, and start them working immediately. Use workspace="worktree" for parallel code writers.',
+        'Spawn one worker, a sharded set (n/tasks), or a heterogeneous wave (batch: [...]) in parallel, post their briefs on the board, and start them working immediately. Use workspace="worktree" for parallel code writers. Supports runtime="auto" + model_tier ("cheap"|"builder"|"top") + budget_guard ("off"|"warn"|"enforce").',
       inputSchema: strictInput({
-        runtime: runtime.optional(),
+        runtime: spawnRuntime.optional().describe('Target runtime: "codex", "gemini", "claude", or "auto" (auto-selects healthiest runtime by live quota posture).'),
+        model_tier: modelTier.optional().describe('Optional complexity tier ("cheap", "builder", "top") mapped to the optimal model/effort for the chosen runtime and quota posture.'),
+        budget_guard: budgetGuard.optional().describe('Optional per-spawn override for quota budget guard ("off", "warn", "enforce"). Defaults to the swarm budget_guard.'),
+        priority: priorityMode.optional().describe('Set "p0" to allow urgent checkpointing even when budget_guard="enforce" freezes a runtime in CRITICAL_SURVIVAL_MODE.'),
         tier: z.enum(['sub_orchestrator', 'worker', 'overseer']).optional(),
         parent: z.string().optional(),
         overseer_mode: overseerMode.optional(),
@@ -1199,6 +1235,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
         let spawned: Awaited<ReturnType<typeof orchestrator.spawnWorkers>>['spawned'];
         let briefPosts: Awaited<ReturnType<typeof orchestrator.spawnWorkers>>['briefPosts'];
         let ownershipWarnings: string[];
+        let budgetWarnings: string[] = [];
         let batchErrors: string[] = [];
 
         if (args.batch && args.batch.length > 0) {
@@ -1208,6 +1245,9 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           const defaults = {
             swarmId: args.swarm_id,
             runtime: args.runtime,
+            modelTier: args.model_tier,
+            budgetGuard: args.budget_guard,
+            priority: args.priority,
             tier: args.tier,
             parent: args.parent,
             overseerMode: args.overseer_mode,
@@ -1238,6 +1278,9 @@ export function createAgyCodexSwarmsMcpServer(opts: {
               focus: item.focus,
               role: item.role ?? defaults.role,
               runtime: item.runtime ?? defaults.runtime,
+              modelTier: item.model_tier ?? defaults.modelTier,
+              budgetGuard: item.budget_guard ?? defaults.budgetGuard,
+              priority: item.priority ?? defaults.priority,
               tier: item.tier ?? defaults.tier,
               parent: item.parent ?? defaults.parent,
               overseerMode: item.overseer_mode ?? defaults.overseerMode,
@@ -1262,7 +1305,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
               contracts: item.contracts ?? defaults.contracts,
             })),
           );
-          ({ swarm, spawned, briefPosts, ownershipWarnings, errors: batchErrors } = res);
+          ({ swarm, spawned, briefPosts, ownershipWarnings, budgetWarnings, errors: batchErrors } = res);
         } else {
           const name = required(args.name, 'name', 'codex_swarm_add');
           const brief = required(args.brief, 'brief', 'codex_swarm_add');
@@ -1270,6 +1313,9 @@ export function createAgyCodexSwarmsMcpServer(opts: {
             swarmId: args.swarm_id,
             name,
             runtime: args.runtime,
+            modelTier: args.model_tier,
+            budgetGuard: args.budget_guard,
+            priority: args.priority,
             tier: args.tier,
             parent: args.parent,
             overseerMode: args.overseer_mode,
@@ -1298,7 +1344,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
             n: args.n,
             tasks: args.tasks,
           });
-          ({ swarm, spawned, briefPosts, ownershipWarnings } = res);
+          ({ swarm, spawned, briefPosts, ownershipWarnings, budgetWarnings } = res);
         }
 
         const head = orchestrator.store.getHeadSeq(swarm.id);
@@ -1309,6 +1355,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
               `- @${m.name} | ${m.tier} | ${m.runtime} | model=${m.model} (${m.effort}${m.serviceTier === 'fast' ? ', fast' : ''}) | sandbox=${m.sandbox}${m.branchName ? ` | branch=${m.branchName}` : ''} | thread=${m.threadId}`,
           ),
           ...ownershipWarnings.map((w) => `Ownership warning: ${w}`),
+          ...budgetWarnings.map((w) => `Budget guard: ${w}`),
           ...batchErrors.map((e) => `Spawn error: ${e}`),
           `Board head is now #${head}.`,
         ];
@@ -1326,6 +1373,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           spawned,
           briefPosts,
           ownershipWarnings,
+          ...(budgetWarnings.length ? { budgetWarnings } : {}),
           ...(batchErrors.length ? { errors: batchErrors } : {}),
         });
       } catch (err) {
@@ -1698,6 +1746,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
             'set_group',
             'set_overseer_mode',
             'set_hierarchy',
+            'set_budget_guard',
             'set_model',
             'compact',
             'recycle',
@@ -1728,6 +1777,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
         tags: z.array(z.string()).optional(),
         lock_name: z.string().optional(),
         hierarchy: hierarchy.optional(),
+        budget_guard: budgetGuard.optional().describe('New budget_guard mode for action="set_budget_guard" ("off", "warn", "enforce").'),
         overseer_mode: overseerMode.optional(),
         model: z.string().optional().describe('New model ID for action="set_model" (e.g. "gpt-6.3-astra", "gemini-4-neon", "gemini-helium").'),
         effort: z.string().optional().describe('Optional new reasoning effort for action="set_model" (e.g. "xhigh", "ultra", "high", "low").'),
@@ -1884,6 +1934,11 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           if (!args.hierarchy) throw new Error('hierarchy is required.');
           const policy = orchestrator.setHierarchyPolicy({ swarmId: args.swarm_id, policy: policyFromInput(args.hierarchy) });
           return okJson('Updated hierarchy policy.', { policy });
+        }
+        if (args.action === 'set_budget_guard') {
+          if (!args.budget_guard) throw new Error('budget_guard is required for action="set_budget_guard".');
+          const mode = orchestrator.setBudgetGuard({ swarmId: args.swarm_id, mode: args.budget_guard });
+          return okJson(`Updated swarm budget_guard to "${mode}".`, { budgetGuard: mode });
         }
         if (args.action === 'set_overseer_mode') {
           if (!args.worker || !args.overseer_mode) throw new Error('worker and overseer_mode are required.');
@@ -2179,7 +2234,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
     'ui_snapshot',
     {
       title: 'UI Fleet Snapshot',
-      description: 'App-only polling snapshot for the Global Codex Swarms Command Center.',
+      description: 'App-only polling snapshot for the Global Command Center.',
       inputSchema: {
         swarm_id: z.string().optional(),
         etag: z.string().optional(),
@@ -2558,6 +2613,29 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           path: resolved.filePath,
           text: null,
         });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ui_portfolio',
+    {
+      title: 'UI Portfolio HQ',
+      description: 'App-only read-only Portfolio HQ manifest loader and live worktree/T3 rescan for the Command Center Portfolio tab.',
+      inputSchema: {
+        refresh: z.boolean().optional().describe('Run a read-only live scan of worktrees and active T3/Codex sessions before returning.'),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const res = await loadOrSyncPortfolio({
+          refresh: Boolean(args.refresh),
+          quota: orchestrator.quota.getSnapshot(),
+        });
+        return okJson('ok', res as unknown as Record<string, unknown>, MAX_MCP_UI_RESPONSE_BYTES);
       } catch (err) {
         return errResult(err);
       }

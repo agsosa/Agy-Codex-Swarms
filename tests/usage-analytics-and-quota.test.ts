@@ -768,7 +768,7 @@ test('MCP ui_usage_analytics & Control Center neural graph builders work within 
       selectedTaskId: null,
     });
     assert.equal(fleetBuilt.input.teams.length, 1);
-    assert.equal(fleetBuilt.input.teams[0].runtimeMix, 'mixed');
+    assert.equal(fleetBuilt.input.teams[0].runtimeMix, 'codex+gemini');
     assert.equal(fleetBuilt.input.tasks.length, 1);
 
     const gridBuilt = buildSummarySwarmNeuralInput({
@@ -779,7 +779,7 @@ test('MCP ui_usage_analytics & Control Center neural graph builders work within 
       collapsedTeams: new Set(),
       collapsedTasks: new Set(),
     });
-    assert.equal(gridBuilt.teams[0].runtimeMix, 'mixed');
+    assert.equal(gridBuilt.teams[0].runtimeMix, 'codex+gemini');
 
     const drawerBuilt = buildDrawerSwarmNeuralInput({
       swarm: snap.swarm!,
@@ -798,7 +798,7 @@ test('MCP ui_usage_analytics & Control Center neural graph builders work within 
       selectedTaskId: null,
     });
     assert.equal(drawerBuilt.input.mixedRuntime, true);
-    assert.equal(drawerBuilt.input.teams[0].runtimeMix, 'mixed');
+    assert.equal(drawerBuilt.input.teams[0].runtimeMix, 'codex+gemini');
     assert.ok(drawerBuilt.input.nodes.some((n) => n.id === 'neon-lead' && n.tier === 'sub_orchestrator'));
   } finally {
     await client.close();

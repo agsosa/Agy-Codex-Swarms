@@ -8,13 +8,13 @@ import type {
   WorkerPreview,
   WorkerRuntime,
 } from '../server/types.js';
-import type {
-  NeuralEdgeSpec,
-  NeuralGraphInput,
-  NeuralNodeSpec,
-  NeuralTaskTabulaSpec,
-  NeuralTeamSpec,
-  TeamRuntimeMix,
+import {
+  teamRuntimeMix,
+  type NeuralEdgeSpec,
+  type NeuralGraphInput,
+  type NeuralNodeSpec,
+  type NeuralTaskTabulaSpec,
+  type NeuralTeamSpec,
 } from '../sidecar-ui/neural-graph.js';
 
 const SWARM_PALETTE = [
@@ -37,20 +37,6 @@ function isObserver(role?: string | null, tier?: string | null): boolean {
 
 function normalizeRt(rt?: WorkerRuntime): WorkerRuntime {
   return rt === 'gemini' ? 'gemini' : rt === 'claude' ? 'claude' : 'codex';
-}
-
-function teamRuntimeMix(runtimes: WorkerRuntime[]): TeamRuntimeMix {
-  let hasCodex = false;
-  let hasGemini = false;
-  let hasClaude = false;
-  for (const rt of runtimes) {
-    if (rt === 'gemini') hasGemini = true;
-    else if (rt === 'claude') hasClaude = true;
-    else hasCodex = true;
-  }
-  if (Number(hasCodex) + Number(hasGemini) + Number(hasClaude) > 1) return 'mixed';
-  if (hasClaude) return 'claude';
-  return hasGemini ? 'gemini' : 'codex';
 }
 
 function swarmColor(s: SwarmSummaryItem, idx: number): string {

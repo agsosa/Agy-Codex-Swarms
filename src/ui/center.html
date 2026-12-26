@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Agy-Codex-Swarms</title>
+    <title>Command Center</title>
     <link rel="stylesheet" href="./center.css" />
   </head>
   <body>
@@ -12,13 +12,13 @@
         <div class="header-left">
           <div class="title-row">
             <span id="fleet-dot" class="status-dot dot-idle"></span>
-            <h1>Agy-Codex-Swarms</h1>
+            <h1>Command Center</h1>
             <span id="codex-pill" class="pill">codex</span>
             <span id="gemini-pill" class="pill hidden"></span>
             <span id="claude-pill" class="pill hidden"></span>
           </div>
           <p class="subtitle">
-            Command Center
+            Agy-Codex-Swarms · Codex + Gemini + Claude
           </p>
         </div>
         <div class="header-right">
@@ -26,6 +26,8 @@
             <button type="button" class="pnav-btn active" data-center-view="cards" role="tab" aria-selected="true">Fleet</button>
             <button type="button" class="pnav-btn" data-center-view="graph" role="tab" aria-selected="false">Global Graph</button>
             <button type="button" class="pnav-btn" data-center-view="usage" role="tab" aria-selected="false">Usage &amp; Drain</button>
+            <button type="button" class="pnav-btn" data-center-view="portfolio" role="tab" aria-selected="false">Portfolio</button>
+            <button type="button" class="pnav-btn" data-center-view="manual" role="tab" aria-selected="false">Manual</button>
           </nav>
           <input id="fleet-search" class="input search-input" type="search" placeholder="Search swarms, workspaces, models…" aria-label="Search fleet" />
         </div>
@@ -149,6 +151,12 @@
 
       <!-- View 3: Usage, Tokens & Historical Drain Analytics -->
       <section id="usage-view" class="usage-view hidden" aria-label="Usage and quota"></section>
+
+      <!-- View 4: Portfolio HQ (Read-Only Master Map + Live Rescan) -->
+      <section id="portfolio-view" class="portfolio-view hidden" aria-label="Portfolio HQ"></section>
+
+      <!-- View 5: Manual de Uso -->
+      <section id="manual-view" class="manual-view hidden" aria-label="Manual de Uso"></section>
 
       <!-- Slide-over Peek Drawer (Modernized Full-Parity Swarm Inspector) -->
       <div id="drawer-backdrop" class="drawer-backdrop hidden">

@@ -60,9 +60,16 @@ import {
   type UsagePaceRange,
   type UsageQuotaWindow,
 } from './usage-charts.js';
+import type { PortfolioSyncResult } from '../server/portfolio-sync.js';
+import {
+  createInitialPortfolioState,
+  renderPortfolioTabHtml,
+  type PortfolioFilter,
+} from './portfolio-view.js';
+import { renderManualTabHtml } from './manual-view.js';
 
 type FilterMode = 'active' | 'all' | 'attention' | 'archived';
-type CenterView = 'cards' | 'graph' | 'usage';
+type CenterView = 'cards' | 'graph' | 'usage' | 'portfolio' | 'manual';
 type GraphLayout = 'map' | 'grid';
 type DrawerTab = 'board' | 'members' | 'reports' | 'graph' | 'worker';
 type MembersStatusFilter = 'all' | 'working' | 'attention' | 'high_ctx';
@@ -191,13 +198,15 @@ const state = {
   workerDetail: null as WorkerDetailPayload | null,
   usage: createInitialUsageState(),
   usageLastFetchedAt: 0,
+  portfolio: createInitialPortfolioState(),
+  manualRendered: false,
   polling: false,
   pollStartedAt: 0,
   connected: false,
   connecting: false,
 };
 
-const app = new App({ name: 'Agy-Codex-Swarms Center', version: '1.0.0' }, {});
+const app = new App({ name: 'Command Center', version: '1.0.0' }, {});
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 
 let fleetGraph: NeuralForceGraph | null = null;
@@ -458,8 +467,8 @@ function renderQuotaCardHtml(
 
 function renderQuotaPanel(snap: SwarmSnapshot): void {
   const panel = $('quota-panel');
-  if (state.centerView === 'usage') {
-    // Usage tab renders the full live concurrent quota section directly.
+  if (state.centerView === 'usage' || state.centerView === 'portfolio' || state.centerView === 'manual') {
+    // Dedicated views render their own header / quota strips without clutter.
     panel.classList.add('hidden');
     return;
   }
@@ -603,6 +612,57 @@ async function loadUsageAnalytics(refresh = false): Promise<void> {
     state.usage.error = state.usage.data ? 'Refresh failed. Showing previous data.' : 'Could not load usage data.';
   }
   if (state.centerView === 'usage') renderUsageView();
+}
+
+let portfolioRequest = 0;
+function renderPortfolioView(): void {
+  const el = $('portfolio-view');
+  if (!el) return;
+  el.innerHTML = renderPortfolioTabHtml(state.portfolio);
+}
+
+async function loadPortfolioData(refresh = false): Promise<void> {
+  const request = ++portfolioRequest;
+  if (!state.connected) {
+    const ok = await ensureConnected();
+    if (!ok || request !== portfolioRequest) return;
+  }
+  state.portfolio.loading = !state.portfolio.data;
+  state.portfolio.refreshing = refresh;
+  state.portfolio.error = null;
+  if (state.centerView === 'portfolio') renderPortfolioView();
+
+  const data = await callServer<PortfolioSyncResult>(
+    'ui_portfolio',
+    { refresh },
+    { timeoutMs: refresh ? 35_000 : 15_000, silent: !refresh },
+  );
+  if (request !== portfolioRequest) return;
+  state.portfolio.loading = false;
+  state.portfolio.refreshing = false;
+  if (data) {
+    state.portfolio.data = data;
+    state.portfolio.lastFetchedAt = Date.now();
+    if (data.error) state.portfolio.error = data.error;
+    if (data.manifest?.fronts?.length && !state.portfolio.selectedId) {
+      state.portfolio.selectedId = data.manifest.fronts[0].id;
+    }
+    if (refresh) showToast('Portfolio HQ re-escaneado (solo lectura)');
+  } else {
+    state.portfolio.error = state.portfolio.data
+      ? 'Falló el re-escaneo. Mostrando el último estado guardado.'
+      : 'No se pudo leer Portfolio HQ.';
+  }
+  if (state.centerView === 'portfolio') renderPortfolioView();
+}
+
+function renderManualView(): void {
+  const el = $('manual-view');
+  if (!el) return;
+  if (!state.manualRendered) {
+    el.innerHTML = renderManualTabHtml();
+    state.manualRendered = true;
+  }
 }
 
 function captureUsageFocusSelector(root: HTMLElement): string | null {
@@ -2822,7 +2882,8 @@ function renderAll(): void {
   $('kpi-total-swarms').textContent = String(nonArchived.length);
   $('kpi-fleet-tokens').textContent = fmtTokens(totalFleetTokens);
   $('kpi-approvals-card').classList.toggle('is-warn', snap.allApprovals.length > 0);
-  $('kpi-strip').classList.toggle('hidden', state.centerView === 'usage');
+  const isFleetOrGraph = state.centerView === 'cards' || state.centerView === 'graph';
+  $('kpi-strip').classList.toggle('hidden', !isFleetOrGraph);
 
   renderQuotaPanel(snap);
 
@@ -2845,13 +2906,18 @@ function renderAll(): void {
   });
 
   const isUsage = state.centerView === 'usage';
+  const isPortfolio = state.centerView === 'portfolio';
+  const isManual = state.centerView === 'manual';
   const enteringUsage = isUsage && $('usage-view').classList.contains('hidden');
-  $('fleet-search').classList.toggle('hidden', isUsage);
-  $('fleet-filter-bar').classList.toggle('hidden', isUsage);
+  const enteringPortfolio = isPortfolio && $('portfolio-view').classList.contains('hidden');
+  $('fleet-search').classList.toggle('hidden', !isFleetOrGraph);
+  $('fleet-filter-bar').classList.toggle('hidden', !isFleetOrGraph);
   $('global-graph-bar').classList.toggle('hidden', state.centerView !== 'graph');
   $('fleet-list').classList.toggle('hidden', state.centerView !== 'cards');
   $('global-graph-view').classList.toggle('hidden', state.centerView !== 'graph');
   $('usage-view').classList.toggle('hidden', !isUsage);
+  $('portfolio-view').classList.toggle('hidden', !isPortfolio);
+  $('manual-view').classList.toggle('hidden', !isManual);
 
   // Global Approvals Inbox
   const apprBox = $('global-approvals');
@@ -2895,6 +2961,14 @@ function renderAll(): void {
     for (const r of gridGraphs.values()) r.graph.setVisible(false);
     // Fleet snapshots must not replace the chart while the user is inspecting it.
     if (enteringUsage) renderUsageView();
+  } else if (state.centerView === 'portfolio') {
+    fleetGraph?.setVisible(false);
+    for (const r of gridGraphs.values()) r.graph.setVisible(false);
+    if (enteringPortfolio) renderPortfolioView();
+  } else if (state.centerView === 'manual') {
+    fleetGraph?.setVisible(false);
+    for (const r of gridGraphs.values()) r.graph.setVisible(false);
+    renderManualView();
   }
 
   if (state.drawerSwarmId) {
@@ -4308,12 +4382,40 @@ function wireEvents(): void {
       if (state.centerView === 'usage' && (!state.usage.data || Date.now() - state.usageLastFetchedAt >= 15_000)) {
         void loadUsageAnalytics(false);
       }
+      if (state.centerView === 'portfolio' && (!state.portfolio.data || Date.now() - state.portfolio.lastFetchedAt >= 30_000)) {
+        void loadPortfolioData(false);
+      }
       if (state.centerView === 'graph' && state.graphLayout === 'map') {
         window.requestAnimationFrame(() => {
           syncGraphHudClearance($('fleet-graph-stage'));
           fleetGraph?.resize();
         });
       }
+      return;
+    }
+
+    const copyPromptBtn = target.closest<HTMLElement>('[data-copy-text]');
+    if (copyPromptBtn?.dataset.copyText) {
+      await copyText(copyPromptBtn.dataset.copyText, 'prompt');
+      return;
+    }
+
+    if (target.closest('[data-portfolio-refresh]')) {
+      void loadPortfolioData(true);
+      return;
+    }
+
+    const pfFilterBtn = target.closest<HTMLElement>('[data-portfolio-filter]');
+    if (pfFilterBtn?.dataset.portfolioFilter) {
+      state.portfolio.filter = pfFilterBtn.dataset.portfolioFilter as PortfolioFilter;
+      renderPortfolioView();
+      return;
+    }
+
+    const pfSelectBtn = target.closest<HTMLElement>('[data-portfolio-select]');
+    if (pfSelectBtn?.dataset.portfolioSelect) {
+      state.portfolio.selectedId = pfSelectBtn.dataset.portfolioSelect;
+      renderPortfolioView();
       return;
     }
 

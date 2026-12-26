@@ -33,8 +33,26 @@ const controlOptions = z.object({
   dryRun: z.boolean(), force: z.boolean(), squash: z.boolean(), removeBranch: z.boolean(),
 }).partial();
 const shareDeps = z.enum(['junction', 'node_path', 'none']);
+const budgetGuard = z.enum(['off', 'warn', 'enforce']);
+const modelTier = z.enum(['cheap', 'builder', 'top']);
+const priorityMode = z.enum(['p0', 'normal']);
+const crossFamilyReview = z.object({
+  enabled: z.boolean(),
+  runtime: z.enum(['codex', 'gemini', 'claude', 'auto_other']),
+  model: nonempty,
+  effort: nonempty,
+  rubric: nonempty,
+  includeArtifacts: z.boolean(),
+  timeoutSeconds: z.number().int().min(15).max(240),
+}).partial().strict();
 const gate = z.object({
-  requireArtifact: z.boolean(), requiredTags: names, visualChecklist: nonempty, maxRetries: z.number().int().nonnegative(),
+  requireArtifact: z.boolean(),
+  requiredTags: names,
+  visualChecklist: nonempty,
+  verifyCommand: nonempty,
+  verifyTimeoutSeconds: z.number().int().min(5).max(300),
+  crossFamilyReview: z.preprocess(camelKeys, crossFamilyReview),
+  maxRetries: z.number().int().nonnegative(),
 }).partial().strict();
 const attachment = z.object({
   id: nonempty.optional(), artifactId: nonempty.optional(), path: nonempty.optional(),
@@ -57,6 +75,7 @@ function camelKeys(value: unknown): Record<string, unknown> {
 const attachments = z.array(z.preprocess(camelKeys, attachment)).optional();
 const overseerMode = z.enum(['read_only', 'advisory', 'active']);
 const runtime = z.enum(['codex', 'gemini', 'claude']);
+const spawnRuntime = z.enum(['codex', 'gemini', 'claude', 'auto']);
 const mergeStrategy = z.enum(['team_branch', 'top_level']);
 const hierarchy = z.object({
   maxDepth: z.number().int().positive(),
@@ -550,7 +569,10 @@ export class ControlIpcServer {
       if (path === '/spawn') {
         const resSpawn = await this.orchestrator.spawnWorkers({
           swarmId,
-          runtime: runtime.optional().parse(body.runtime),
+          runtime: spawnRuntime.optional().parse(body.runtime),
+          modelTier: modelTier.optional().parse(body.modelTier),
+          budgetGuard: budgetGuard.optional().parse(body.budgetGuard),
+          priority: priorityMode.optional().parse(body.priority),
           ownedFiles: names.optional().parse(body.ownedFiles),
           ownershipMode: z.enum(['warn', 'block']).optional().parse(body.ownershipMode),
           completionGate: z.preprocess(camelKeys, gate).optional().parse(body.completionGate),
@@ -577,6 +599,7 @@ export class ControlIpcServer {
         sendJson(res, 200, {
           spawned: resSpawn.spawned,
           ownershipWarnings: resSpawn.ownershipWarnings,
+          budgetWarnings: resSpawn.budgetWarnings,
           snapshot: this.orchestrator.getSnapshot({ swarmId: resSpawn.swarm.id, ...scopedSnapshot }),
         });
         return;
@@ -688,6 +711,8 @@ export class ControlIpcServer {
           result = this.orchestrator.setOverseerMode({ swarmId, worker, mode: overseerMode.parse(body.overseerMode ?? body.mode) });
         } else if (action === 'set_hierarchy') {
           result = this.orchestrator.setHierarchyPolicy({ swarmId, policy: hierarchy.parse(body.hierarchy ?? body.policy) });
+        } else if (action === 'set_budget_guard') {
+          result = { budgetGuard: this.orchestrator.setBudgetGuard({ swarmId, mode: budgetGuard.parse(body.budgetGuard ?? body.mode) }) };
         } else if (action === 'merge' && worker) {
           result = await this.orchestrator.mergeWorktreeAsync({
             swarmId,

@@ -67,9 +67,9 @@ Mix runtimes freely in a single swarm — pair **Gemini (`gemini-4-neon`)** for 
 
 Watch your entire organization think and collaborate in real time on a force-directed neural canvas — both per-chat in the Sidecar and fleet-wide in the Command Center:
 
-- **Organic team territories:** Soft, dynamically wrapping convex team hulls group each workstream while letting active cross-team message edges pull collaborating agents closer together.
-- **Instant visual telemetry:** Golden-orange Orchestrator & Sub-Orchestrator cores, Codex/Gemini runtime emblems (with diagonal-split badges for mixed teams), context occupancy rings, activity-scaled nodes, and outer-edge **Task cards**.
-- **Floating chat sidebar & timeline scrubbing:** Click any agent, edge, collapsed team orb, or task card to open a left-side overlay showing live stats and chat-style turns — or scrub the full message timeline to replay how the swarm evolved.
+- **Live Neural Swarm Graph:** Organic team hulls, golden-orange leads, 1-way / 2-way (`codex+claude`, `gemini+claude`, `codex+gemini`) / 3-way (`all3`) runtime emblems, context occupancy rings, and full timeline replay.
+- **Auto-Routing, Quota Guardrails & Blind Cross-Family Review:** Spawn with `runtime: "auto"` + `model_tier: "cheap" | "builder" | "top"` + `budget_guard: "off" | "warn" | "enforce"`, persistent Claude `stream-json` sessions with live `steer` and interactive `--permission-prompt-tool stdio` approvals, on-demand Claude quota refresh, and blind `completion_gate.cross_family_review`.
+- **Unified Global Command Center (`Command Center` sidebar tab):** Five native tabs — **Fleet**, **Global Graph**, **Usage & Drain** (7d + 5h across Codex, Gemini, and Claude), **Portfolio** (read-only live rescan), and **Manual**.
 
 ---
 

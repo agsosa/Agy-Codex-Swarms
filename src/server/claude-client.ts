@@ -7,6 +7,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { inferMimeType } from './board-store.js';
+import type { JsonRpcServerRequest } from './codex-client.js';
 import { locateClaudeBinary } from './claude-locator.js';
 import { DEFAULT_CLAUDE_MODELS, workerEnv } from './runtime-adapter.js';
 import type {
@@ -40,6 +41,7 @@ const EMPTY_USAGE: UsageCounters = {
 };
 
 const VALID_CLAUDE_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const DEFAULT_PERSISTENT_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 
 const READ_ONLY_ALLOWED_TOOLS = [
   'Read',
@@ -61,12 +63,203 @@ const READ_ONLY_ALLOWED_TOOLS = [
 
 const READ_ONLY_DISALLOWED_TOOLS = ['Edit', 'Write', 'NotebookEdit'];
 
+interface PendingClaudeControlRequest {
+  session: ClaudePersistentSession;
+  requestId: string;
+  input: Json;
+  permissionSuggestions: Json[];
+}
+
+interface ActivePersistentTurn {
+  turnId: string;
+  output: ClaudeTurnOutput;
+  resolve: () => void;
+  reject: (err: Error) => void;
+}
+
+class ClaudePersistentSession {
+  readonly proc: ChildProcess;
+  readonly configKey: string;
+  readonly lines: ReturnType<typeof createInterface>;
+  closed = false;
+  stderr = '';
+  activeTurn: ActivePersistentTurn | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+
+  constructor(
+    proc: ChildProcess,
+    configKey: string,
+    private st: ClaudeThreadState,
+    private idleTimeoutMs: number,
+    private onControlRequest: (session: ClaudePersistentSession, ev: Json) => void,
+  ) {
+    this.proc = proc;
+    this.configKey = configKey;
+    this.lines = createInterface({ input: proc.stdout! });
+
+    proc.once('error', (err) => this.handleClose(err));
+    proc.stdin?.on('error', (err) => this.handleClose(err));
+    this.lines.on('error', (err) => this.handleClose(err));
+    proc.stderr?.on('data', (chunk) => {
+      this.stderr = (this.stderr + chunk).slice(-4096);
+    });
+    onProcessEnd(proc, (code, signal) => {
+      const msg = this.stderr.trim() || `claude exited unexpectedly (${signal ?? code})`;
+      const turn = this.activeTurn;
+      if (turn && code === 0 && !turn.output.streamError) {
+        this.activeTurn = null;
+        this.close();
+        turn.resolve();
+      } else {
+        this.handleClose(new Error(turn?.output.streamError || msg));
+      }
+    });
+    this.lines.on('line', (line) => {
+      if (this.closed) return;
+      this.handleLine(line);
+    });
+  }
+
+  isAlive(): boolean {
+    return (
+      !this.closed &&
+      this.proc.exitCode == null &&
+      this.proc.signalCode == null &&
+      !this.proc.killed &&
+      Boolean(this.proc.stdin && !this.proc.stdin.destroyed && !this.proc.stdin.writableEnded)
+    );
+  }
+
+  clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  armIdleTimer(): void {
+    this.clearIdleTimer();
+    if (this.closed || this.idleTimeoutMs <= 0) return;
+    this.idleTimer = setTimeout(() => this.close(), this.idleTimeoutMs);
+    this.idleTimer.unref?.();
+  }
+
+  sendRaw(payload: Json): void {
+    if (!this.isAlive() || !this.proc.stdin) {
+      throw new Error('claude stream-json stdin closed');
+    }
+    this.proc.stdin.write(JSON.stringify(payload) + '\n');
+  }
+
+  runTurn(turnId: string, prompt: string, output: ClaudeTurnOutput, images?: RuntimeImageInput[]): Promise<void> {
+    if (!this.isAlive()) return Promise.reject(new Error('claude persistent session is closed'));
+    if (this.activeTurn) return Promise.reject(new Error('claude persistent session already has an active turn'));
+    this.clearIdleTimer();
+    return new Promise<void>((resolve, reject) => {
+      this.activeTurn = { turnId, output, resolve, reject };
+      try {
+        this.sendRaw(buildStreamUserMessage(prompt, images));
+      } catch (err) {
+        this.activeTurn = null;
+        this.close();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  steer(prompt: string, images?: RuntimeImageInput[]): void {
+    if (!this.isAlive() || !this.activeTurn) {
+      throw new Error('No active persistent Claude turn to steer');
+    }
+    this.sendRaw(buildStreamUserMessage(prompt, images));
+  }
+
+  interruptActive(): void {
+    const active = this.activeTurn;
+    if (!active) return;
+    if (this.isAlive()) {
+      try {
+        this.sendRaw({
+          type: 'control_request',
+          request_id: 'int-' + randomUUID().slice(0, 8),
+          request: { subtype: 'interrupt' },
+        });
+      } catch {
+        this.close();
+        return;
+      }
+      const killTimer = setTimeout(() => {
+        if (this.activeTurn === active) this.close();
+      }, 1500);
+      killTimer.unref?.();
+    } else {
+      this.close();
+    }
+  }
+
+  close(): void {
+    this.handleClose();
+  }
+
+  private handleClose(err?: Error): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.clearIdleTimer();
+    this.lines.close();
+    if (this.st.persistentSession === this) this.st.persistentSession = null;
+    if (this.st.activeProc === this.proc) this.st.activeProc = null;
+    const pending = this.activeTurn;
+    this.activeTurn = null;
+    if (pending) {
+      if (this.st.interrupted && !err) {
+        pending.resolve();
+      } else if (this.st.interrupted) {
+        pending.resolve();
+      } else {
+        pending.reject(err ?? new Error('claude persistent session closed'));
+      }
+    }
+    terminateProcessTree(this.proc);
+  }
+
+  private handleLine(line: string): void {
+    const event = parseLine(line);
+    if (!Object.keys(event).length) return;
+    const sid = event.session_id ?? event.sessionId;
+    if (typeof sid === 'string' && sid) {
+      this.st.sessionId = sid;
+      this.st.forkOnNextTurn = false;
+    }
+
+    if (event.type === 'control_request') {
+      this.onControlRequest(this, event);
+      return;
+    }
+
+    const active = this.activeTurn;
+    if (!active) return;
+    if (this.st.interrupted && event.type !== 'result') return;
+
+    active.output.update(event);
+    if (event.type === 'result') {
+      this.activeTurn = null;
+      if (active.output.streamError && !this.st.interrupted) {
+        active.reject(new Error(active.output.streamError));
+      } else {
+        this.armIdleTimer();
+        active.resolve();
+      }
+    }
+  }
+}
+
 interface ClaudeThreadState extends RuntimeStartThreadOptions {
   threadId: string;
   sessionId: string | null;
   forkOnNextTurn: boolean;
   effort?: string;
   activeProc: ChildProcess | null;
+  persistentSession: ClaudePersistentSession | null;
   activeTurnId: string | null;
   mcpConfigPath: string | null;
   tempMcpConfig: boolean;
@@ -165,6 +358,15 @@ function parseClaudeUsage(raw: unknown): UsageCounters | null {
 }
 
 function buildStreamUserMessage(prompt: string, images: RuntimeImageInput[] = []): Json {
+  if (!images || images.length === 0) {
+    return {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: prompt,
+      },
+    };
+  }
   const content: Json[] = [{ type: 'text', text: prompt }];
   for (const img of images) {
     try {
@@ -206,6 +408,10 @@ function autoApprove(st: ClaudeThreadState): boolean {
     st.approvalPolicy === 'never' ||
     (st.approvalPolicy === 'on-request' && st.approvalsReviewer === 'auto_review')
   );
+}
+
+function interactiveApprovalsEnabled(st: ClaudeThreadState): boolean {
+  return st.sandbox !== 'read-only' && !autoApprove(st);
 }
 
 function terminateProcessTree(proc: ChildProcess): void {
@@ -282,7 +488,6 @@ export function parseClaudeRateLimitEvent(infoRaw: unknown): Json | null {
     if (mins > 0) pushWin(mins, object(rawWin));
   }
 
-  // Fallback to fastWeeklyPace or top-level utilization if unifiedWindows was absent
   if (!seen.has(10080) && info.fastWeeklyPace && typeof info.fastWeeklyPace === 'object') {
     pushWin(10080, object(info.fastWeeklyPace));
   }
@@ -543,7 +748,6 @@ class ClaudeTurnOutput {
           this.flushThought();
           const id = String(block.id ?? randomUUID());
           const name = String(block.name ?? 'tool');
-          // Full assistant block carries the complete parsed `input` (command / file_path).
           const tracked = classifyTool(id, name, block.input);
           this.tools.set(id, tracked);
           this.startedTools.add(id);
@@ -614,21 +818,28 @@ class ClaudeTurnOutput {
 export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapter {
   readonly runtime = 'claude' as const;
   private threads = new Map<string, ClaudeThreadState>();
+  private pendingControlRequests = new Map<string, PendingClaudeControlRequest>();
   private models = [...DEFAULT_CLAUDE_MODELS];
   private started = false;
   private spawnFn: typeof spawn;
   private claudeHomeDir: string;
+  private persistentIdleTimeoutMs: number;
+  private disablePersistent: boolean;
 
   constructor(
     private opts: {
       binaryInfo?: RuntimeBinaryInfo;
       spawnFn?: typeof spawn;
       claudeHomeDir?: string;
+      persistentIdleTimeoutMs?: number;
+      disablePersistent?: boolean;
     } = {},
   ) {
     super();
     this.spawnFn = opts.spawnFn ?? spawn;
     this.claudeHomeDir = opts.claudeHomeDir ?? join(homedir(), '.claude');
+    this.persistentIdleTimeoutMs = opts.persistentIdleTimeoutMs ?? DEFAULT_PERSISTENT_IDLE_TIMEOUT_MS;
+    this.disablePersistent = Boolean(opts.disablePersistent);
   }
 
   getBinaryInfo(forceRefresh = false): RuntimeBinaryInfo {
@@ -658,6 +869,86 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
   async listModels(includeHidden = false): Promise<CodexModelInfo[]> {
     this.refreshModelsFromLocalCatalog();
     return includeHidden ? this.models : this.models.filter((m) => !m.hidden);
+  }
+
+  /**
+   * Explicit on-demand 1-shot Haiku quota probe (invoked ONLY on explicit user Refresh when
+   * Claude has no fresh quota data yet — never called on background polling timers).
+   */
+  async readUsageLimits(timeoutMs = 20_000): Promise<Json> {
+    const info = this.getBinaryInfo();
+    if (!info.available || !info.path) {
+      throw new Error(info.error || 'Claude Code CLI (`claude`) is not available');
+    }
+    const args = [
+      '-p',
+      'ok',
+      '--model',
+      'claude-haiku-5-5',
+      '--effort',
+      'low',
+      '--tools',
+      '',
+      '--max-turns',
+      '1',
+      '--no-session-persistence',
+      '--strict-mcp-config',
+      '--mcp-config',
+      '{"mcpServers":{}}',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+    ];
+    const isCmdShim = Boolean(info.isCmdShim);
+    const cmd = isCmdShim && process.platform === 'win32' ? `"${info.path}"` : info.path;
+
+    return new Promise<Json>((resolve, reject) => {
+      const proc = this.spawnFn(cmd, args, {
+        env: workerEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        shell: isCmdShim,
+      });
+      let settled = false;
+      let stderr = '';
+      let captured: Json | null = null;
+      const lines = createInterface({ input: proc.stdout! });
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        lines.close();
+        terminateProcessTree(proc);
+        if (err) reject(err);
+        else if (captured) resolve(captured);
+        else reject(new Error(stderr.trim() || 'Claude CLI did not emit rate_limit_event'));
+      };
+      const timer = setTimeout(() => done(new Error(`claude usage probe timed out after ${timeoutMs}ms`)), timeoutMs);
+      timer.unref?.();
+      proc.stderr?.on('data', (c) => {
+        if (stderr.length < 4096) stderr += c.toString('utf8');
+      });
+      proc.once('error', (err) => done(err));
+      lines.on('line', (line) => {
+        const ev = parseLine(line);
+        if (ev.type === 'rate_limit_event') {
+          const parsed = parseClaudeRateLimitEvent(ev.rate_limit_info);
+          if (parsed) {
+            captured = parsed;
+            done();
+          }
+        }
+      });
+      lines.once('close', () => {
+        if (captured) done();
+      });
+      onProcessEnd(proc, (code, signal) => {
+        setImmediate(() => {
+          if (captured) done();
+          else done(new Error(stderr.trim() || `claude usage probe exited (${signal ?? code})`));
+        });
+      });
+    });
   }
 
   /**
@@ -717,7 +1008,7 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
   }
 
   /**
-   * Detect external local Claude Code sessions (e.g. T3 Code, Claude CLI) by inspecting
+   * Detect external local Claude Code sessions (e.g. T3 Code, standalone CLI) by inspecting
    * recent mtime updates on `~/.claude/projects/<project>/<session>.jsonl` without reading tokens/credentials.
    */
   probeExternalActiveSessions(nowMs = Date.now(), activeWindowMs = 90_000): {
@@ -744,7 +1035,6 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
           continue;
         }
         if (!dirStat.isDirectory()) continue;
-        // Skip project folders untouched for > 15 minutes
         if (nowMs - dirStat.mtimeMs > 15 * 60_000) continue;
         let files: string[];
         try {
@@ -777,6 +1067,133 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
     return { activeCount, earliestRecentStart };
   }
 
+  /** Respond to a pending Claude `--permission-prompt-tool=stdio` control_request. */
+  respondToServerRequest(id: string | number, result: Record<string, unknown>): void {
+    const key = String(id);
+    const entry = this.pendingControlRequests.get(key);
+    if (!entry) return;
+    this.pendingControlRequests.delete(key);
+    if (!entry.session.isAlive()) return;
+
+    const decision = typeof result.decision === 'string' ? result.decision : '';
+    const hasPermissions =
+      result.permissions && typeof result.permissions === 'object' && Object.keys(result.permissions as Json).length > 0;
+    const allow =
+      decision === 'accept' ||
+      decision === 'acceptForSession' ||
+      (!decision && (hasPermissions || result.behavior === 'allow'));
+    const forSession = decision === 'acceptForSession' || result.scope === 'session';
+
+    const inner: Json = allow
+      ? {
+          behavior: 'allow',
+          updatedInput: entry.input,
+          ...(forSession && entry.permissionSuggestions.length > 0
+            ? { updatedPermissions: entry.permissionSuggestions }
+            : {}),
+        }
+      : {
+          behavior: 'deny',
+          message: typeof result.message === 'string' ? result.message : 'Declined by user',
+        };
+
+    try {
+      entry.session.sendRaw({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: entry.requestId,
+          response: inner,
+        },
+      });
+    } catch {
+      entry.session.close();
+    }
+  }
+
+  respondErrorToServerRequest(id: string | number, _code: number, message: string): void {
+    this.respondToServerRequest(id, { decision: 'decline', message });
+  }
+
+  private handleControlRequest(st: ClaudeThreadState, session: ClaudePersistentSession, ev: Json): void {
+    const requestId = typeof ev.request_id === 'string' ? ev.request_id : '';
+    const req = object(ev.request);
+    if (!requestId) return;
+
+    if (req.subtype !== 'can_use_tool') {
+      try {
+        session.sendRaw({
+          type: 'control_response',
+          response: { subtype: 'error', request_id: requestId, error: `Unsupported control subtype: ${String(req.subtype ?? '')}` },
+        });
+      } catch {
+        session.close();
+      }
+      return;
+    }
+
+    const toolName = String(req.tool_name ?? req.display_name ?? 'tool');
+    const input = object(req.input);
+    const suggestions = Array.isArray(req.permission_suggestions)
+      ? (req.permission_suggestions as unknown[]).map(object)
+      : [];
+
+    // Always auto-allow internal swarm bridge MCP tools or threads configured for auto-approve
+    if (toolName.startsWith('mcp__swarm__') || autoApprove(st)) {
+      try {
+        session.sendRaw({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: requestId,
+            response: { behavior: 'allow', updatedInput: input },
+          },
+        });
+      } catch {
+        session.close();
+      }
+      return;
+    }
+
+    const rpcId = `claude-ctl:${requestId}`;
+    this.pendingControlRequests.set(rpcId, {
+      session,
+      requestId,
+      input,
+      permissionSuggestions: suggestions,
+    });
+
+    let method = 'item/permissions/requestApproval';
+    let command: string | undefined;
+    let reason = String(req.description ?? '').trim();
+    if (toolName === 'Bash' || toolName === 'PowerShell') {
+      method = 'item/commandExecution/requestApproval';
+      command = String(input.command ?? '').trim() || toolName;
+    } else if (/^(Edit|Write|NotebookEdit|MultiEdit)$/.test(toolName)) {
+      method = 'item/fileChange/requestApproval';
+      const filePath = String(input.file_path ?? input.notebook_path ?? input.path ?? '').trim();
+      reason = reason || (filePath ? `${toolName} ${filePath}` : toolName);
+    } else {
+      reason = reason ? `${toolName}: ${reason}` : toolName;
+    }
+
+    const serverReq: JsonRpcServerRequest = {
+      id: rpcId,
+      method,
+      params: {
+        runtime: 'claude',
+        threadId: st.threadId,
+        turnId: st.activeTurnId ?? '',
+        toolName,
+        ...(command ? { command } : {}),
+        ...(reason ? { reason } : {}),
+        input,
+        permissions: suggestions,
+      },
+    };
+    this.emit('serverRequest', serverReq);
+  }
+
   async startThread(opts: RuntimeStartThreadOptions) {
     return this.resumeThread({ ...opts, threadId: 'claude-' + randomUUID().slice(0, 12) });
   }
@@ -801,6 +1218,7 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
       nodePath: opts.nodePath ?? source?.nodePath,
       workerBridge: bridge,
       activeProc: null,
+      persistentSession: null,
       activeTurnId: null,
       mcpConfigPath: bridge?.mcpConfigPath ?? null,
       tempMcpConfig: false,
@@ -837,6 +1255,7 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
       nodePath: opts.nodePath ?? prev?.nodePath,
       workerBridge: bridge,
       activeProc: null,
+      persistentSession: null,
       activeTurnId: null,
       mcpConfigPath: bridge?.mcpConfigPath ?? null,
       tempMcpConfig: false,
@@ -847,7 +1266,10 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
       contextWindow: prev?.contextWindow,
     };
     this.prepareMcpConfig(st, bridge);
-    if (prev) this.removeConfig(prev);
+    if (prev) {
+      prev.persistentSession?.close();
+      this.removeConfig(prev);
+    }
     this.threads.set(threadId, st);
     return { threadId };
   }
@@ -864,6 +1286,18 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
 
   private removeConfig(st: ClaudeThreadState) {
     if (st.tempMcpConfig && st.mcpConfigPath) rmSync(st.mcpConfigPath, { force: true });
+  }
+
+  private sessionConfigKey(st: ClaudeThreadState): string {
+    return JSON.stringify([
+      resolveClaudeModelFlag(st.model),
+      normalizeClaudeEffort(st.effort) ?? '',
+      st.cwd,
+      st.sandbox,
+      st.approvalPolicy,
+      st.approvalsReviewer ?? '',
+      st.mcpConfigPath ?? '',
+    ]);
   }
 
   async startTurn(opts: RuntimeStartTurnOptions) {
@@ -902,7 +1336,7 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
     setImmediate(async () => {
       let error: { message: string } | undefined;
       try {
-        if (!st.interrupted) await this.runTurn(st, prompt, output, opts.images);
+        if (!st.interrupted) await this.runTurn(st, turnId, prompt, output, opts.images);
       } catch (err) {
         if (!st.interrupted) error = { message: err instanceof Error ? err.message : String(err) };
       }
@@ -921,6 +1355,29 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
       notify('turn/completed', { turn: { id: turnId, status, error } });
     });
     return { turnId };
+  }
+
+  /**
+   * Live mid-turn steering over the active persistent Claude stream-json session.
+   * Injects a new user message into stdin without waiting for process teardown.
+   */
+  async steerTurn(params: {
+    threadId: string;
+    expectedTurnId: string;
+    text: string;
+    images?: RuntimeImageInput[];
+  }): Promise<{ turnId: string }> {
+    const st = this.threads.get(params.threadId);
+    if (!st) throw new Error('Unknown Claude thread: ' + params.threadId);
+    const session = st.persistentSession;
+    if (!session || !session.isAlive() || !session.activeTurn) {
+      throw new Error('Claude thread has no live persistent turn to steer');
+    }
+    if (params.expectedTurnId && st.activeTurnId && params.expectedTurnId !== st.activeTurnId) {
+      throw new Error('Claude active turn changed before steer could be delivered');
+    }
+    session.steer(params.text, params.images);
+    return { turnId: st.activeTurnId ?? params.expectedTurnId };
   }
 
   private buildArgs(st: ClaudeThreadState): string[] {
@@ -957,6 +1414,17 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
       );
     } else if (autoApprove(st)) {
       args.push('--permission-mode', 'bypassPermissions', '--allow-dangerously-skip-permissions', '--add-dir', st.cwd);
+    } else if (interactiveApprovalsEnabled(st)) {
+      args.push(
+        '--permission-mode',
+        'manual',
+        '--permission-prompt-tool',
+        'stdio',
+        '--allowedTools',
+        'mcp__swarm__*',
+        '--add-dir',
+        st.cwd,
+      );
     } else {
       args.push(
         '--permission-mode',
@@ -1008,7 +1476,52 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
     });
   }
 
-  private runTurn(
+  private ensurePersistentSession(st: ClaudeThreadState): ClaudePersistentSession {
+    const key = this.sessionConfigKey(st);
+    const existing = st.persistentSession;
+    if (existing && existing.isAlive() && !st.forkOnNextTurn && existing.configKey === key) {
+      existing.clearIdleTimer();
+      return existing;
+    }
+    existing?.close();
+
+    const args = this.buildArgs(st);
+    const proc = this.launch(args, st);
+    const session = new ClaudePersistentSession(
+      proc,
+      key,
+      st,
+      this.persistentIdleTimeoutMs,
+      (sess, ev) => this.handleControlRequest(st, sess, ev),
+    );
+    st.persistentSession = session;
+    st.activeProc = proc;
+    return session;
+  }
+
+  private async runTurn(
+    st: ClaudeThreadState,
+    turnId: string,
+    prompt: string,
+    output: ClaudeTurnOutput,
+    images?: RuntimeImageInput[],
+  ): Promise<void> {
+    if (this.disablePersistent) {
+      await this.runOneShotTurn(st, prompt, output, images);
+      return;
+    }
+
+    const session = this.ensurePersistentSession(st);
+    st.instructionsSent = true;
+    st.cancel = () => session.interruptActive();
+    try {
+      await session.runTurn(turnId, prompt, output, images);
+    } finally {
+      st.cancel = undefined;
+    }
+  }
+
+  private runOneShotTurn(
     st: ClaudeThreadState,
     prompt: string,
     output: ClaudeTurnOutput,
@@ -1103,7 +1616,7 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
     };
     const output = new ClaudeTurnOutput(notify, notifyGlobal, st.committedUsage, st.lastContextUsed, st.contextWindow);
     try {
-      await this.runTurn(st, '/compact', output);
+      await this.runTurn(st, compactId, '/compact', output);
       if (output.turnUsage) st.committedUsage = addUsage(st.committedUsage ?? EMPTY_USAGE, output.turnUsage);
       if (output.lastContextUsed > 0) st.lastContextUsed = output.lastContextUsed;
       if (output.contextWindow != null && output.contextWindow > 0) st.contextWindow = output.contextWindow;
@@ -1123,12 +1636,17 @@ export class ClaudeCliClient extends EventEmitter implements WorkerRuntimeAdapte
     const st = this.threads.get(threadId);
     if (!st) return;
     if (st.activeTurnId) await this.interruptTurn(threadId, st.activeTurnId);
+    st.persistentSession?.close();
+    for (const [k, pending] of this.pendingControlRequests.entries()) {
+      if (pending.session === st.persistentSession) this.pendingControlRequests.delete(k);
+    }
     this.threads.delete(threadId);
     this.removeConfig(st);
   }
 
   async shutdown() {
     this.started = false;
+    this.pendingControlRequests.clear();
     await Promise.all([...this.threads.keys()].map((id) => this.unsubscribeThread(id)));
   }
 }

@@ -11,6 +11,8 @@ export type ApprovalMode = 'auto_review' | 'never' | 'escalate';
 export type WorkspaceMode = 'inherit' | 'worktree';
 export type WakeMode = 'mentions' | 'any' | 'none';
 export type WorkerRuntime = 'codex' | 'gemini' | 'claude';
+export type BudgetGuardMode = 'off' | 'warn' | 'enforce';
+export type ModelTier = 'cheap' | 'builder' | 'top';
 export type MemberTier = 'coordinator' | 'sub_orchestrator' | 'worker' | 'overseer';
 export type OverseerMode = 'read_only' | 'advisory' | 'active';
 export type MergeStrategy = 'team_branch' | 'top_level';
@@ -33,6 +35,20 @@ export interface BoardAttachment {
   version?: number;
 }
 
+export interface CrossFamilyReviewConfig {
+  enabled?: boolean;
+  /** Target reviewer runtime ('auto_other' picks the healthiest available runtime from a different family than the author). */
+  runtime?: WorkerRuntime | 'auto_other';
+  model?: string;
+  effort?: string;
+  /** Optional custom rubric / acceptance criteria for the blind reviewer. */
+  rubric?: string;
+  /** Include latest worker artifact metadata / image attachments in the blind review (default true). */
+  includeArtifacts?: boolean;
+  /** Max seconds to wait for the 1-shot blind review (default 90, max 240). */
+  timeoutSeconds?: number;
+}
+
 export interface CompletionGate {
   requireArtifact?: boolean;
   requiredTags?: string[];
@@ -41,6 +57,8 @@ export interface CompletionGate {
   verifyCommand?: string;
   /** Max seconds for verifyCommand before timing out (default 90, max 300). */
   verifyTimeoutSeconds?: number;
+  /** Optional 1-shot blind cross-family review triggered after verifyCommand/tags pass. */
+  crossFamilyReview?: CrossFamilyReviewConfig;
   maxRetries?: number;
 }
 
@@ -482,6 +500,7 @@ export interface QuotaSnapshot {
 export interface PendingApproval {
   id: string;
   rpcId: string | number;
+  runtime?: WorkerRuntime;
   worker: string;
   threadId: string;
   turnId: string;
@@ -594,6 +613,7 @@ export interface SwarmMeta {
   archived: boolean;
   /** Optional multi-layer hierarchy configuration & budgets. */
   hierarchy?: HierarchyPolicy;
+  budgetGuard?: BudgetGuardMode;
   autoCompact?: boolean;
   shareDeps?: ShareDepsMode;
   sharePaths?: string[];
@@ -635,6 +655,7 @@ export interface SwarmSummaryItem {
   archived: boolean;
   /** Optional multi-layer hierarchy configuration & budgets. */
   hierarchy?: HierarchyPolicy;
+  budgetGuard?: BudgetGuardMode;
   autoCompact?: boolean;
   shareDeps?: ShareDepsMode;
   sharePaths?: string[];
@@ -725,6 +746,7 @@ export interface SwarmSnapshot {
     archived: boolean;
     hierarchical?: boolean;
     hierarchy?: HierarchyPolicy;
+    budgetGuard?: BudgetGuardMode;
     channels?: ChannelSummary[];
     head: number;
     createdAt: string;

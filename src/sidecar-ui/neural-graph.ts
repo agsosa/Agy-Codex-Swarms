@@ -1,6 +1,14 @@
 import type { GateStatus, MemberTier, ResourceLockInfo, WorkerRuntime, WorkerStatus } from '../server/types.js';
 
-export type TeamRuntimeMix = 'codex' | 'gemini' | 'claude' | 'mixed';
+export type TeamRuntimeMix =
+  | 'codex'
+  | 'gemini'
+  | 'claude'
+  | 'codex+gemini'
+  | 'codex+claude'
+  | 'gemini+claude'
+  | 'all3'
+  | 'mixed';
 
 export interface NeuralTeamSpec {
   id: string;
@@ -410,7 +418,13 @@ export function teamRuntimeMix(runtimes: Iterable<WorkerRuntime>): TeamRuntimeMi
     if (rt === 'gemini') hasGemini = true;
     else if (rt === 'claude') hasClaude = true;
     else hasCodex = true;
-    if (Number(hasCodex) + Number(hasGemini) + Number(hasClaude) > 1) return 'mixed';
+  }
+  const count = Number(hasCodex) + Number(hasGemini) + Number(hasClaude);
+  if (count === 3) return 'all3';
+  if (count === 2) {
+    if (hasCodex && hasClaude) return 'codex+claude';
+    if (hasGemini && hasClaude) return 'gemini+claude';
+    return 'codex+gemini';
   }
   if (hasClaude) return 'claude';
   return hasGemini ? 'gemini' : 'codex';
@@ -5445,6 +5459,22 @@ export class NeuralForceGraph {
     return this.theme.fg2;
   }
 
+  private drawSingleRuntimeLogo(
+    ctx: CanvasRenderingContext2D,
+    rt: WorkerRuntime,
+    x: number,
+    y: number,
+    size: number,
+    layout: 'orb' | 'inline',
+  ): void {
+    const C = this.theme;
+    const codexR = layout === 'orb' ? size * 0.65 : size * 0.98;
+    const geminiR = layout === 'orb' ? size * 0.67 : size * 1.02;
+    if (rt === 'gemini') this.drawGeminiLogo(ctx, x, y, geminiR, C.violet);
+    else if (rt === 'claude') this.drawClaudeLogo(ctx, x, y, codexR, C.claude);
+    else this.drawCodexLogo(ctx, x, y, codexR, C.fg);
+  }
+
   private drawTeamRuntimeEmblem(
     ctx: CanvasRenderingContext2D,
     x: number,
@@ -5457,25 +5487,56 @@ export class NeuralForceGraph {
     const codexR = layout === 'orb' ? size * 0.65 : size * 0.98;
     const geminiR = layout === 'orb' ? size * 0.67 : size * 1.02;
 
-    if (mix === 'codex') {
-      this.drawCodexLogo(ctx, x, y, codexR, C.fg);
-      return;
-    }
-    if (mix === 'gemini') {
-      this.drawGeminiLogo(ctx, x, y, geminiR, C.violet);
-      return;
-    }
-    if (mix === 'claude') {
-      this.drawClaudeLogo(ctx, x, y, codexR, C.claude);
+    if (mix === 'codex' || mix === 'gemini' || mix === 'claude') {
+      this.drawSingleRuntimeLogo(ctx, mix, x, y, size, layout);
       return;
     }
 
-    // Mixed team: full-size Codex & Gemini logos cleanly split along the '/' diagonal!
     const extent = Math.max(codexR, geminiR) * 1.45;
+
+    if (mix === 'all3') {
+      // 3-way triad emblem: Codex (top), Claude (bottom-left), Gemini (bottom-right) in 120° wedges
+      const sectors: Array<{ rt: WorkerRuntime; start: number; end: number; ox: number; oy: number }> = [
+        { rt: 'codex', start: -Math.PI * (5 / 6), end: -Math.PI / 6, ox: 0, oy: -size * 0.16 },
+        { rt: 'gemini', start: -Math.PI / 6, end: Math.PI / 2, ox: size * 0.14, oy: size * 0.12 },
+        { rt: 'claude', start: Math.PI / 2, end: Math.PI * (7 / 6), ox: -size * 0.14, oy: size * 0.12 },
+      ];
+      for (const sec of sectors) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.arc(x, y, extent, sec.start, sec.end);
+        ctx.closePath();
+        ctx.clip();
+        this.drawSingleRuntimeLogo(ctx, sec.rt, x + sec.ox, y + sec.oy, size * 0.84, layout);
+        ctx.restore();
+      }
+      const spoke = layout === 'orb' ? size * 0.64 : size * 0.94;
+      ctx.save();
+      ctx.strokeStyle = this.rgba(C.fg2, 0.82);
+      ctx.lineWidth = Math.max(1.15, size * (layout === 'orb' ? 0.06 : 0.16));
+      ctx.lineCap = 'round';
+      for (const ang of [-Math.PI / 6, Math.PI / 2, -Math.PI * (5 / 6)]) {
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + Math.cos(ang) * spoke, y + Math.sin(ang) * spoke);
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+
+    // 2-way mixed team: exact pair cleanly split along the '/' diagonal
+    const pair: [WorkerRuntime, WorkerRuntime] =
+      mix === 'codex+claude'
+        ? ['codex', 'claude']
+        : mix === 'gemini+claude'
+          ? ['gemini', 'claude']
+          : ['codex', 'gemini'];
     const gap = Math.max(1.1, size * (layout === 'orb' ? 0.065 : 0.14));
     const shift = gap * Math.SQRT1_2;
 
-    // Top-left half-plane -> full-size Codex blossom
+    // Top-left half-plane -> first runtime
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(x - extent - shift, y - extent - shift);
@@ -5483,10 +5544,10 @@ export class NeuralForceGraph {
     ctx.lineTo(x - extent - shift, y + extent - shift);
     ctx.closePath();
     ctx.clip();
-    this.drawCodexLogo(ctx, x, y, codexR, C.fg);
+    this.drawSingleRuntimeLogo(ctx, pair[0], x, y, size, layout);
     ctx.restore();
 
-    // Bottom-right half-plane -> full-size Gemini sparkle
+    // Bottom-right half-plane -> second runtime
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(x + extent + shift, y + extent + shift);
@@ -5494,7 +5555,7 @@ export class NeuralForceGraph {
     ctx.lineTo(x - extent + shift, y + extent + shift);
     ctx.closePath();
     ctx.clip();
-    this.drawGeminiLogo(ctx, x, y, geminiR, C.violet);
+    this.drawSingleRuntimeLogo(ctx, pair[1], x, y, size, layout);
     ctx.restore();
 
     // Crisp diagonal '/' divider cut cleanly across the seam

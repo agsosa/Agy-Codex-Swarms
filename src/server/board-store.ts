@@ -22,6 +22,7 @@ import { atomicTempPath } from './data-paths.js';
 import type {
   ArtifactKind,
   BoardAttachment,
+  BudgetGuardMode,
   PinnedContract,
   SplitProposal,
   SwarmArtifact,
@@ -814,6 +815,7 @@ export class BoardStore {
       updatedAt: meta.updatedAt,
       hierarchy: meta.hierarchy,
       hierarchical: isSwarmHierarchical(meta),
+      ...(meta.budgetGuard ? { budgetGuard: meta.budgetGuard } : {}),
       leadCount: livePreviews.filter((m) => m.tier === 'sub_orchestrator').length,
       overseerCount: livePreviews.filter((m) => m.tier === 'overseer').length,
       runtimeCounts,
@@ -900,6 +902,7 @@ export class BoardStore {
     conversationId?: string | null;
     conversationTitle?: string | null;
     hierarchy?: Partial<HierarchyPolicy>;
+    budgetGuard?: BudgetGuardMode;
     groups?: Array<{ id: string; label?: string; description?: string; color?: string }>;
   }): SwarmMeta {
     const now = new Date().toISOString();
@@ -926,6 +929,7 @@ export class BoardStore {
       conversationTitle: params.conversationTitle ?? null,
       archived: false,
       ...(params.hierarchy ? { hierarchy: { ...DEFAULT_HIERARCHY_POLICY, ...params.hierarchy } } : {}),
+      ...(params.budgetGuard ? { budgetGuard: params.budgetGuard } : {}),
       createdAt: now,
       updatedAt: now,
       groups: groupsMap,
@@ -945,6 +949,16 @@ export class BoardStore {
     this.saveIndex();
     this.bumpRevision();
     return meta;
+  }
+
+  setBudgetGuard(swarmId: string, mode: BudgetGuardMode): BudgetGuardMode {
+    const meta = this.swarms.get(swarmId);
+    if (!meta) throw new Error(`Swarm not found: ${swarmId}`);
+    meta.budgetGuard = mode;
+    meta.updatedAt = new Date().toISOString();
+    this.flushSwarm(swarmId);
+    this.bumpRevision(swarmId);
+    return mode;
   }
 
   pinContract(swarmId: string, params: {

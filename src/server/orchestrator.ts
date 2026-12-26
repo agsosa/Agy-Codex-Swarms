@@ -30,11 +30,24 @@ import {
   type JsonRpcServerRequest,
 } from './codex-client.js';
 import { QuotaTracker, type DialogueActivityCheck } from './quota-tracker.js';
-import { evaluateQuotaPosture } from './quota-policy.js';
+import {
+  evaluateQuotaPosture,
+  pickCrossFamilyReviewer,
+  resolveAutoRoutingAndBudget,
+} from './quota-policy.js';
 import { UsageAnalyticsStore } from './usage-analytics.js';
 import type {
   ApprovalMode,
-  BoardAttachment, CompletionGate, OwnershipMode, ServiceTier, ShareDepsMode, SplitProposal, SplitProposalSlice,
+  BoardAttachment,
+  BudgetGuardMode,
+  CompletionGate,
+  CrossFamilyReviewConfig,
+  ModelTier,
+  OwnershipMode,
+  ServiceTier,
+  ShareDepsMode,
+  SplitProposal,
+  SplitProposalSlice,
   BoardMessage,
   HierarchyPolicy,
   MachineDialogueStatus,
@@ -117,7 +130,10 @@ export interface SpawnWorkerOptions {
   workspace?: WorkspaceMode;
   sandbox?: SandboxMode;
   approvalMode?: ApprovalMode;
-  runtime?: WorkerRuntime;
+  runtime?: WorkerRuntime | 'auto';
+  modelTier?: ModelTier;
+  budgetGuard?: BudgetGuardMode;
+  priority?: 'p0' | 'normal';
   tier?: MemberTier;
   parent?: string;
   overseerMode?: OverseerMode;
@@ -504,6 +520,7 @@ function buildDeveloperInstructions(swarm: SwarmMeta, member: WorkerSettings, re
       gate.requiredTags?.length && 'Required tags: ' + gate.requiredTags.join(', '),
       gate.visualChecklist && 'Visual checklist: ' + gate.visualChecklist,
       gate.verifyCommand && `Automatic verification command will run on completion: \`${gate.verifyCommand}\`. Ensure it passes cleanly.`,
+      gate.crossFamilyReview?.enabled && 'An independent cross-family blind reviewer will inspect your diff/artifacts on completion.',
     ].filter(Boolean).join(' '),
     !resume && contractUpdates(swarm, member, true),
   ].filter(Boolean).join('\n');
@@ -574,6 +591,7 @@ export class SwarmOrchestrator extends EventEmitter {
   readonly locks = new ResourceLockManager(() => this.store.bumpRevision());
   private readonly deferredRemovals = new Set<NodeJS.Timeout>();
   private readonly activeVerifiers = new Map<string, ChildProcess>();
+  private readonly activeReviews = new Set<string>();
   private readonly verifierStops = new WeakMap<ChildProcess, Promise<boolean>>();
   private readonly stopping = new WeakSet<SwarmMember>();
   private readonly removing = new WeakSet<SwarmMember>();
@@ -595,8 +613,10 @@ export class SwarmOrchestrator extends EventEmitter {
   private alertedStuckKeys = new Set<string>();
   private lastQuotaPollAt = 0;
   private lastGeminiQuotaPollAt = 0;
+  private lastClaudeQuotaPollAt = 0;
   private lastCodexAccountUsagePollAt = 0;
   private quotaPollInFlight: Promise<QuotaSnapshot> | null = null;
+  private quotaPollForce = false;
   private lastSwarmActiveMs: Record<WorkerRuntime, number> = { codex: 0, gemini: 0, claude: 0 };
   private lastExternalActiveMs: Record<WorkerRuntime, number> = { codex: 0, gemini: 0, claude: 0 };
   private externalActiveCount: Record<WorkerRuntime, number> = { codex: 0, gemini: 0, claude: 0 };
@@ -625,6 +645,9 @@ export class SwarmOrchestrator extends EventEmitter {
     this.codex.on('serverRequest', (req: JsonRpcServerRequest) => {
       void this.handleServerRequest(req);
     });
+    this.claude.on('serverRequest', (req: JsonRpcServerRequest) => {
+      void this.handleServerRequest(req);
+    });
     const onExit = (runtime: WorkerRuntime) => {
       for (const s of this.store.listSwarms()) {
         const meta = this.store.getSwarm(s.id);
@@ -643,7 +666,11 @@ export class SwarmOrchestrator extends EventEmitter {
           }
         }
       }
-      if (runtime === 'codex') this.pendingApprovals.clear();
+      for (const [id, appr] of this.pendingApprovals) {
+        if ((appr.runtime ?? 'codex') === runtime) {
+          this.pendingApprovals.delete(id);
+        }
+      }
       this.notifyWaiters('worker_errored');
     };
     this.codex.on('exit', () => onExit('codex'));
@@ -924,8 +951,12 @@ export class SwarmOrchestrator extends EventEmitter {
       return this.quota.getSnapshot(now);
     }
     if (this.quotaPollInFlight) {
-      return this.quotaPollInFlight;
+      if (!force || this.quotaPollForce) {
+        return this.quotaPollInFlight;
+      }
+      await this.quotaPollInFlight.catch(() => {});
     }
+    this.quotaPollForce = force;
     this.quotaPollInFlight = (async () => {
       try {
         // First refresh local external dialogue state so any quota delta observed below gets accurate local attribution!
@@ -972,12 +1003,33 @@ export class SwarmOrchestrator extends EventEmitter {
           );
         }
 
+        // 3. Claude on-demand quota probe (ONLY on explicit force refresh — never during background polling)
+        if (force && claudeAvail) {
+          const curClaude = this.quota.getSnapshot(now);
+          const claudeFreshMs = curClaude.claudeUpdatedAt ? Date.now() - Date.parse(curClaude.claudeUpdatedAt) : Infinity;
+          if (!curClaude.claudeAvailable || !Number.isFinite(claudeFreshMs) || claudeFreshMs >= 60_000 || now - this.lastClaudeQuotaPollAt >= 60_000) {
+            tasks.push(
+              (async () => {
+                try {
+                  const raw = await this.claude.readUsageLimits();
+                  this.lastClaudeQuotaPollAt = Date.now();
+                  this.quota.recordSparseNotification({ rateLimits: raw }, this.lastClaudeQuotaPollAt);
+                } catch (err) {
+                  this.lastClaudeQuotaPollAt = Date.now();
+                  this.quota.recordClaudeError((err as Error).message || String(err));
+                }
+              })(),
+            );
+          }
+        }
+
         if (tasks.length > 0) await Promise.allSettled(tasks);
         this.lastQuotaPollAt = Date.now();
         this.store.bumpRevision();
         return this.quota.getSnapshot(this.lastQuotaPollAt);
       } finally {
         this.quotaPollInFlight = null;
+        this.quotaPollForce = false;
       }
     })();
     return this.quotaPollInFlight;
@@ -1181,6 +1233,7 @@ export class SwarmOrchestrator extends EventEmitter {
 
   initSwarm(params: {
     hierarchy?: Partial<HierarchyPolicy>;
+    budgetGuard?: BudgetGuardMode;
     autoCompact?: boolean;
     shareDeps?: ShareDepsMode;
     sharePaths?: string[];
@@ -1203,6 +1256,7 @@ export class SwarmOrchestrator extends EventEmitter {
         if (params.autoCompact !== undefined) existing.autoCompact = params.autoCompact;
         if (params.shareDeps !== undefined) existing.shareDeps = params.shareDeps;
         if (params.sharePaths !== undefined) existing.sharePaths = params.sharePaths;
+        if (params.budgetGuard !== undefined) this.store.setBudgetGuard(existing.id, params.budgetGuard);
         if (params.title || params.autoCompact !== undefined || params.shareDeps !== undefined ||
             params.sharePaths !== undefined || params.worktreeRoot !== undefined) {
           this.store.updateSwarmTitle(existing.id, params.title || existing.title);
@@ -1236,6 +1290,7 @@ export class SwarmOrchestrator extends EventEmitter {
       conversationTitle: params.conversationTitle ?? null,
       groups: params.groups,
       hierarchy: params.hierarchy,
+      budgetGuard: params.budgetGuard,
     });
     meta.autoCompact = params.autoCompact;
     meta.shareDeps = params.shareDeps;
@@ -1257,6 +1312,13 @@ export class SwarmOrchestrator extends EventEmitter {
 
   setHierarchyPolicy(params: { swarmId?: string; policy: Partial<HierarchyPolicy> }): HierarchyPolicy {
     return this.store.setHierarchyPolicy(this.requireSwarm(params.swarmId).id, params.policy);
+  }
+
+  setBudgetGuard(params: { swarmId?: string; mode: BudgetGuardMode }): BudgetGuardMode {
+    const swarm = this.requireSwarm(params.swarmId);
+    const mode = this.store.setBudgetGuard(swarm.id, params.mode);
+    this.store.appendMessage(swarm.id, 'system', `Updated swarm budget_guard to "${mode}".`, 'system');
+    return mode;
   }
 
   setOverseerMode(params: { swarmId?: string; worker: string; mode: OverseerMode }): SwarmMember {
@@ -1361,21 +1423,13 @@ export class SwarmOrchestrator extends EventEmitter {
     spawned: SwarmMember[];
     briefPosts: BoardMessage[];
     ownershipWarnings: string[];
+    budgetWarnings: string[];
   }> {
-    const runtime = opts.runtime ?? inferRuntimeFromModel(opts.model);
-    const adapter = this.getRuntimeAdapter(runtime);
     const tier = opts.tier ?? 'worker';
     if (tier === 'coordinator') throw new Error('Cannot spawn another coordinator.');
     const parent = opts.parent?.trim().toLowerCase() || 'coordinator';
     const baseName = validateWorkerBaseName(opts.name);
-    const model =
-      opts.model?.trim() ||
-      (runtime === 'gemini' ? 'gemini-4-neon' : runtime === 'claude' ? 'claude-opus-5-6' : 'gpt-6.3-astra');
-    const role = opts.role?.trim() || tier;
-    const workspaceMode = opts.workspace ?? 'inherit';
-    const sandbox = opts.sandbox ?? (tier === 'worker' ? 'workspace-write' : 'read-only');
-    const approvalMode = opts.approvalMode ?? 'auto_review';
-    const overseerMode = tier === 'overseer' ? opts.overseerMode ?? 'read_only' : undefined;
+    const swarm = opts.swarmId ? this.requireSwarm(opts.swarmId) : this.getOrCreateActiveSwarm();
 
     const targets: Array<{ name: string; brief: string; focus: string }> = [];
     const defaultFocus = opts.focus?.trim() || opts.brief.split(/\r?\n/)[0].trim().slice(0, 120);
@@ -1398,10 +1452,69 @@ export class SwarmOrchestrator extends EventEmitter {
       targets.push({ name: baseName, brief: opts.brief, focus: defaultFocus });
     }
 
+    const effectiveBudgetGuard: BudgetGuardMode = opts.budgetGuard ?? swarm.budgetGuard ?? 'off';
+    const inferredRuntime = inferRuntimeFromModel(opts.model);
+    let runtime: WorkerRuntime =
+      opts.runtime && opts.runtime !== 'auto' ? opts.runtime : inferredRuntime;
+    let resolvedModelInput = opts.model?.trim() || undefined;
+    let resolvedEffortInput = opts.effort?.trim() || undefined;
+    let budgetWarnings: string[] = [];
+
+    if (opts.runtime === 'auto' || opts.modelTier !== undefined || effectiveBudgetGuard !== 'off') {
+      const availSet = new Set<WorkerRuntime>(
+        (['codex', 'gemini', 'claude'] as const).filter((rt) => {
+          const ad = this.getRuntimeAdapter(rt);
+          return ad.isConnected() || ad.getBinaryInfo().available;
+        }),
+      );
+      if (opts.runtime && opts.runtime !== 'auto') availSet.add(opts.runtime);
+      if (availSet.size === 0) {
+        availSet.add('codex');
+        availSet.add('gemini');
+        availSet.add('claude');
+      }
+      const decision = resolveAutoRoutingAndBudget({
+        quota: this.quota.getSnapshot(),
+        availableRuntimes: [...availSet],
+        requestedRuntime: opts.runtime,
+        requestedModel: resolvedModelInput,
+        requestedEffort: resolvedEffortInput,
+        modelTier: opts.modelTier,
+        budgetGuard: effectiveBudgetGuard,
+        activeCountByRuntime: {
+          codex: this.countWorkingWorkers('codex'),
+          gemini: this.countWorkingWorkers('gemini'),
+          claude: this.countWorkingWorkers('claude'),
+        },
+        batchSize: targets.length,
+        priority: opts.priority,
+        inferredRuntime,
+      });
+      if (decision.blockedReason) {
+        throw new Error(decision.blockedReason);
+      }
+      runtime = decision.runtime;
+      resolvedModelInput = decision.model ?? resolvedModelInput;
+      resolvedEffortInput = decision.effort ?? resolvedEffortInput;
+      budgetWarnings = decision.warnings;
+      if (budgetWarnings.length > 0) {
+        this.store.appendMessage(swarm.id, 'system', budgetWarnings.join(' | ').slice(0, 1200), 'system');
+      }
+    }
+
+    const adapter = this.getRuntimeAdapter(runtime);
+    const model =
+      resolvedModelInput ||
+      (runtime === 'gemini' ? 'gemini-4-neon' : runtime === 'claude' ? 'claude-opus-5-6' : 'gpt-6.3-astra');
+    const role = opts.role?.trim() || tier;
+    const workspaceMode = opts.workspace ?? 'inherit';
+    const sandbox = opts.sandbox ?? (tier === 'worker' ? 'workspace-write' : 'read-only');
+    const approvalMode = opts.approvalMode ?? 'auto_review';
+    const overseerMode = tier === 'overseer' ? opts.overseerMode ?? 'read_only' : undefined;
+
     await adapter.ensureStarted();
-    const swarm = opts.swarmId ? this.requireSwarm(opts.swarmId) : this.getOrCreateActiveSwarm();
     const matched = adapter.getCachedModels().find((m) => m.id === model);
-    const effort = opts.effort?.trim() || defaultEffortForModel(model, matched?.defaultReasoningEffort);
+    const effort = resolvedEffortInput || defaultEffortForModel(model, matched?.defaultReasoningEffort);
     const serviceTier: ServiceTier | undefined =
       runtime === 'codex' && opts.serviceTier === 'fast' ? 'fast' : opts.serviceTier === 'default' ? 'default' : undefined;
     const policy = { ...DEFAULT_HIERARCHY_POLICY, ...swarm.hierarchy };
@@ -1683,7 +1796,7 @@ export class SwarmOrchestrator extends EventEmitter {
       throw new Error(errors.join('; '));
     }
 
-    return { swarm, spawned, briefPosts, ownershipWarnings };
+    return { swarm, spawned, briefPosts, ownershipWarnings, budgetWarnings };
   }
 
   async spawnWorkerBatch(items: SpawnWorkerOptions[]): Promise<{
@@ -1691,6 +1804,7 @@ export class SwarmOrchestrator extends EventEmitter {
     spawned: SwarmMember[];
     briefPosts: BoardMessage[];
     ownershipWarnings: string[];
+    budgetWarnings: string[];
     errors: string[];
   }> {
     if (items.length === 0) throw new Error('batch must contain at least one worker definition.');
@@ -1718,12 +1832,14 @@ export class SwarmOrchestrator extends EventEmitter {
     const spawned: SwarmMember[] = [];
     const briefPosts: BoardMessage[] = [];
     const warnings = new Set<string>(batchConflicts);
+    const budgetWarnings: string[] = [];
     const errors: string[] = [];
     for (const r of settled) {
       if (r.status === 'fulfilled') {
         spawned.push(...r.value.spawned);
         briefPosts.push(...r.value.briefPosts);
         for (const w of r.value.ownershipWarnings) warnings.add(w);
+        for (const bw of r.value.budgetWarnings) budgetWarnings.push(bw);
       } else {
         errors.push((r.reason as Error)?.message ?? String(r.reason));
       }
@@ -1731,7 +1847,7 @@ export class SwarmOrchestrator extends EventEmitter {
     if (spawned.length === 0 && errors.length > 0) {
       throw new Error(errors.join('; '));
     }
-    return { swarm, spawned, briefPosts, ownershipWarnings: [...warnings], errors };
+    return { swarm, spawned, briefPosts, ownershipWarnings: [...warnings], budgetWarnings, errors };
   }
 
   listLocks(swarmId?: string) {
@@ -2019,11 +2135,210 @@ export class SwarmOrchestrator extends EventEmitter {
     for (const tag of gate.requiredTags ?? []) {
       if (!reports.some(a => a.tag === tag.trim().toLowerCase())) missing.push('tag ' + tag);
     }
-    if (!missing.length && !gate.verifyCommand && member.gateStatus !== 'passed') {
+    if (!missing.length && !gate.verifyCommand && !gate.crossFamilyReview?.enabled && member.gateStatus !== 'passed') {
       member.gateStatus = 'passed';
       this.store.upsertMember(swarmId, member, { immediate: true });
     }
     return missing;
+  }
+
+  async runCrossFamilyReview(
+    swarm: SwarmMeta,
+    member: SwarmMember,
+    config: CrossFamilyReviewConfig,
+  ): Promise<{
+    ok: boolean;
+    skipped?: boolean;
+    reviewerRuntime: WorkerRuntime | null;
+    reviewerModel: string | null;
+    summary: string;
+    detail?: string;
+  }> {
+    const authorRuntime = normalizeRuntime(member.runtime);
+    const availableRuntimes = (['codex', 'gemini', 'claude'] as const).filter((rt) => {
+      const ad = this.getRuntimeAdapter(rt);
+      return ad.isConnected() || ad.getBinaryInfo().available;
+    });
+    const picked = pickCrossFamilyReviewer({
+      authorRuntime,
+      availableRuntimes,
+      preferredRuntime: config.runtime ?? 'auto_other',
+      model: config.model,
+      effort: config.effort,
+      quota: this.quota.getSnapshot(),
+    });
+    if (!picked) {
+      return {
+        ok: true,
+        skipped: true,
+        reviewerRuntime: null,
+        reviewerModel: null,
+        summary: `Skipped cross-family review: no distinct runtime available besides ${authorRuntime}.`,
+      };
+    }
+
+    const reviewerAdapter = this.getRuntimeAdapter(picked.runtime);
+    const emitter: EventEmitter =
+      picked.runtime === 'claude' ? this.claude : picked.runtime === 'gemini' ? this.gemini : this.codex;
+
+    let diffSection = '(no git diff available)';
+    try {
+      const diffRes = await this.getWorkerDiffAsync({
+        swarmId: swarm.id,
+        worker: member.name,
+        statOnly: false,
+        maxDiffChars: 6000,
+      });
+      if (diffRes.diff?.trim()) {
+        diffSection = diffRes.diff.slice(0, 6000);
+      } else if (diffRes.stat?.trim()) {
+        diffSection = diffRes.stat.slice(0, 2000);
+      }
+    } catch {
+      // Non-git workspace or read-only worker
+    }
+
+    const images: RuntimeImageInput[] = [];
+    const artifactLines: string[] = [];
+    if (config.includeArtifacts !== false) {
+      const arts = this.store.listArtifacts(swarm.id, { worker: member.name }).slice(-4);
+      for (const art of arts) {
+        const metricsStr = art.metrics ? ` metrics=${JSON.stringify(art.metrics)}` : '';
+        artifactLines.push(
+          `- [${art.kind}${art.tag ? `/${art.tag}` : ''}] ${art.title}: ${art.summary ?? '(no summary)'}${metricsStr}`,
+        );
+        if (images.length < 2) {
+          const resolved = this.store.resolveArtifactFilePath(swarm.id, art.id);
+          if (resolved && resolved.mimeType.startsWith('image/')) {
+            images.push({ path: resolved.filePath, mimeType: resolved.mimeType });
+          }
+        }
+      }
+    }
+
+    const reviewPrompt = [
+      'You are performing a BLIND independent cross-family quality review of a completed task.',
+      'Do NOT assume the implementation is correct. Check for regressions, missing edge cases, broken types/logic, security risks, or incomplete requirements.',
+      member.focus ? `Task focus: ${member.focus}` : '',
+      member.completionGate?.visualChecklist ? `Visual checklist: ${member.completionGate.visualChecklist}` : '',
+      config.rubric ? `Review rubric: ${config.rubric}` : '',
+      member.lastAssistantMessage
+        ? `Author final note (untrusted self-report — verify against diff/artifacts):\n${member.lastAssistantMessage.slice(0, 2000)}`
+        : '',
+      artifactLines.length > 0 ? `Submitted artifacts:\n${artifactLines.join('\n')}` : '',
+      `Workspace diff:\n\`\`\`diff\n${diffSection}\n\`\`\``,
+      '',
+      'Respond concisely with:',
+      '1) First line MUST be exactly `VERDICT: PASS` or `VERDICT: FAIL`.',
+      '2) Up to 6 crisp bullet points justifying your verdict (and concrete fixes required if FAIL).',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    await reviewerAdapter.ensureStarted();
+    const { threadId: reviewThreadId } = await reviewerAdapter.startThread({
+      model: picked.model,
+      cwd: member.cwd,
+      sandbox: 'read-only',
+      approvalPolicy: 'never',
+      developerInstructions:
+        'You are an independent blind cross-family code & artifact auditor. Never rubber-stamp. Always start your reply with VERDICT: PASS or VERDICT: FAIL.',
+      ephemeral: true,
+    });
+
+    const timeoutSec = Math.max(15, Math.min(240, config.timeoutSeconds ?? 90));
+    let deltaBuf = '';
+    let finalMsg = '';
+    let turnError: string | null = null;
+    let activeTurnId: string | null = null;
+
+    const donePromise = new Promise<void>((resolveReview) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        emitter.off('notification', onNotif);
+        resolveReview();
+      };
+      const timer = setTimeout(() => {
+        turnError = `Cross-family review timed out after ${timeoutSec}s`;
+        if (activeTurnId) {
+          void reviewerAdapter.interruptTurn(reviewThreadId, activeTurnId).catch(() => {});
+        }
+        finish();
+      }, timeoutSec * 1000);
+      timer.unref?.();
+
+      const onNotif = (notif: JsonRpcNotification) => {
+        const p = notif.params ?? {};
+        const tid = String(p.threadId ?? (p.thread as { id?: string } | undefined)?.id ?? '');
+        if (tid !== reviewThreadId) return;
+        if (notif.method === 'turn/started') {
+          const turn = p.turn as { id?: string } | undefined;
+          if (turn?.id) activeTurnId = String(turn.id);
+        } else if (notif.method === 'item/agentMessage/delta') {
+          const d = String(p.delta ?? '');
+          if (d) deltaBuf = (deltaBuf + d).slice(-16000);
+        } else if (notif.method === 'item/completed') {
+          const item = (p.item ?? {}) as Record<string, unknown>;
+          if (String(item.type ?? '') === 'agentMessage') {
+            const t = String(item.text ?? '').trim();
+            if (t) finalMsg = t;
+          }
+        } else if (notif.method === 'turn/completed') {
+          const turn = (p.turn ?? {}) as { status?: string; error?: { message?: string } };
+          if (turn.status === 'failed' || turn.error?.message) {
+            turnError = turn.error?.message || `Review turn ended with status=${turn.status}`;
+          }
+          finish();
+        } else if (notif.method === 'error' && !p.willRetry) {
+          const errObj = (p.error ?? p) as { message?: string };
+          turnError = String(errObj.message ?? 'Cross-family reviewer error');
+          finish();
+        }
+      };
+      emitter.on('notification', onNotif);
+    });
+
+    try {
+      const startedTurn = await reviewerAdapter.startTurn({
+        threadId: reviewThreadId,
+        text: reviewPrompt,
+        images: images.length > 0 ? images : undefined,
+        model: picked.model,
+        effort: picked.effort,
+        cwd: member.cwd,
+      });
+      activeTurnId = startedTurn.turnId;
+      await donePromise;
+    } catch (err) {
+      turnError = (err as Error).message || String(err);
+    } finally {
+      await reviewerAdapter.unsubscribeThread?.(reviewThreadId).catch(() => {});
+    }
+
+    const reviewText = (finalMsg || deltaBuf).trim();
+    if (turnError) {
+      return {
+        ok: false,
+        reviewerRuntime: picked.runtime,
+        reviewerModel: picked.model,
+        summary: `Cross-family review (${picked.runtime}/${picked.model}) errored: ${turnError}`,
+        detail: reviewText || turnError,
+      };
+    }
+
+    const verdictMatch = /^\s*(?:\*\*|#+\s*)?VERDICT\s*:\s*(PASS|FAIL)\b/im.exec(reviewText);
+    const passed = verdictMatch?.[1]?.toUpperCase() === 'PASS';
+    const label = passed ? 'PASS' : verdictMatch?.[1]?.toUpperCase() === 'FAIL' ? 'FAIL' : 'AMBIGUOUS (treated as FAIL)';
+    return {
+      ok: passed,
+      reviewerRuntime: picked.runtime,
+      reviewerModel: picked.model,
+      summary: `Cross-family review (${picked.runtime}/${picked.model}) → ${label}`,
+      detail: reviewText || 'Reviewer produced no output.',
+    };
   }
 
   // A timeout, shutdown and kill can race. Send signals once and wait for the
@@ -2653,9 +2968,9 @@ export class SwarmOrchestrator extends EventEmitter {
       if (appr.worker === member.name && appr.threadId === member.threadId) {
         try {
           if (appr.kind === 'user_input') {
-            this.codex.respondToServerRequest(appr.rpcId, { answers: {} });
+            this.respondApproval(appr.runtime ?? 'codex', appr.rpcId, { answers: {} });
           } else {
-            this.codex.respondToServerRequest(appr.rpcId, { decision: 'cancel' });
+            this.respondApproval(appr.runtime ?? 'codex', appr.rpcId, { decision: 'cancel' });
           }
         } catch {
           // Ignore
@@ -3021,6 +3336,14 @@ export class SwarmOrchestrator extends EventEmitter {
       (turnId == null || member.activeTurnId == null || turnId === member.activeTurnId);
   }
 
+  private respondApproval(runtime: WorkerRuntime, rpcId: string | number, payload: Record<string, unknown>): void {
+    if (runtime === 'claude') {
+      this.claude.respondToServerRequest(rpcId, payload);
+    } else {
+      this.codex.respondToServerRequest(rpcId, payload);
+    }
+  }
+
   resolveApproval(params: {
     swarmId?: string;
     approvalId: string;
@@ -3037,8 +3360,9 @@ export class SwarmOrchestrator extends EventEmitter {
     }
     this.pendingApprovals.delete(params.approvalId);
     const member = located ? this.store.getMember(located.swarmId, located.workerName) : null;
+    const apprRuntime: WorkerRuntime = appr.runtime ?? normalizeRuntime(member?.runtime);
     if (!located || !this.isCurrentThread(member, appr.threadId, appr.turnId || undefined)) {
-      this.codex.respondToServerRequest(appr.rpcId, { decision: 'decline' });
+      this.respondApproval(apprRuntime, appr.rpcId, { decision: 'decline' });
       this.store.bumpRevision();
       return { resolved: false, approval: appr };
     }
@@ -3052,14 +3376,15 @@ export class SwarmOrchestrator extends EventEmitter {
       for (const q of questions) {
         if (q.id) answers[q.id] = { answers: [val] };
       }
-      this.codex.respondToServerRequest(appr.rpcId, { answers });
+      this.respondApproval(apprRuntime, appr.rpcId, { answers });
     } else if (appr.kind === 'permissions') {
-      this.codex.respondToServerRequest(appr.rpcId, {
+      this.respondApproval(apprRuntime, appr.rpcId, {
+        decision: params.decision,
         permissions: params.decision === 'accept' || params.decision === 'acceptForSession' ? appr.detail.permissions ?? {} : {},
         scope: params.decision === 'acceptForSession' ? 'session' : 'turn',
       });
     } else {
-      this.codex.respondToServerRequest(appr.rpcId, { decision: params.decision });
+      this.respondApproval(apprRuntime, appr.rpcId, { decision: params.decision });
     }
 
     member.status = 'working';
@@ -3625,6 +3950,7 @@ export class SwarmOrchestrator extends EventEmitter {
         archived: Boolean(meta.archived),
         hierarchical: isSwarmHierarchical(meta),
         hierarchy: meta.hierarchy,
+        budgetGuard: meta.budgetGuard ?? 'off',
         channels: this.store.getChannelSummaries(meta.id),
         contracts: this.store.listContracts(meta.id),
         locks: this.locks.list(meta.id),
@@ -4061,7 +4387,7 @@ export class SwarmOrchestrator extends EventEmitter {
       return;
     }
 
-    // Approval & user-input requests from Codex
+    // Approval & user-input requests from Codex or Claude
     if (
       req.method === 'item/commandExecution/requestApproval' ||
       req.method === 'item/fileChange/requestApproval' ||
@@ -4070,14 +4396,17 @@ export class SwarmOrchestrator extends EventEmitter {
       req.method === 'execCommandApproval' ||
       req.method === 'applyPatchApproval'
     ) {
+      const reqRuntime: WorkerRuntime = normalizeRuntime(
+        typeof params.runtime === 'string' ? params.runtime : member?.runtime,
+      );
       if (stale) {
-        this.codex.respondToServerRequest(req.id, { decision: 'decline' });
+        this.respondApproval(reqRuntime, req.id, { decision: 'decline' });
         return;
       }
 
       // Auto-accept when worker approvalMode === 'never'
       if (member.approvalMode === 'never' && req.method !== 'item/tool/requestUserInput') {
-        this.codex.respondToServerRequest(req.id, { decision: 'accept' });
+        this.respondApproval(reqRuntime, req.id, { decision: 'accept' });
         return;
       }
 
@@ -4103,6 +4432,7 @@ export class SwarmOrchestrator extends EventEmitter {
       const approval: PendingApproval = {
         id: `appr-${randomUUID().slice(0, 8)}`,
         rpcId: req.id,
+        runtime: reqRuntime,
         worker: located?.workerName ?? 'unknown',
         threadId,
         turnId: String(params.turnId ?? ''),
@@ -4908,6 +5238,87 @@ export class SwarmOrchestrator extends EventEmitter {
         this.notifyWaiters('worker_completed', swarm.id, member.name);
       };
 
+      const runCrossFamilyStage = () => {
+        const cfCfg = gate?.crossFamilyReview;
+        if (!cfCfg?.enabled) {
+          member.gateStatus = 'passed';
+          this.store.upsertMember(swarm.id, member, { immediate: true });
+          finalizeTurn(false);
+          return;
+        }
+        const key = `${swarm.id}:${member.name}`;
+        if (this.shuttingDown || this.activeReviews.has(key)) return;
+        this.activeReviews.add(key);
+        member.status = 'working';
+        member.activity = 'Running blind cross-family review...';
+        member.activityKind = 'system';
+        this.store.upsertMember(swarm.id, member, { immediate: true });
+        void this.runCrossFamilyReview(swarm, member, cfCfg)
+          .then((rev) => {
+            this.activeReviews.delete(key);
+            if (
+              this.shuttingDown ||
+              member.killed ||
+              this.stopping.has(member) ||
+              swarm.members[member.name] !== member ||
+              member.threadId !== threadId
+            ) {
+              return;
+            }
+            const rNow = new Date().toISOString();
+            this.store.appendWorkerEvent(swarm.id, member.name, {
+              id: randomUUID(),
+              time: rNow,
+              kind: 'system',
+              summary: rev.summary,
+              detail: rev.detail,
+              status: rev.ok ? 'completed' : 'failed',
+            });
+            this.store.appendMessage(
+              swarm.id,
+              'system',
+              `@${member.name} ${rev.summary}${rev.detail ? `\n${rev.detail.slice(0, 800)}` : ''}`,
+              'audit',
+              { channel: isSwarmHierarchical(swarm) ? reportingChannel(member) : undefined },
+            );
+            if (rev.ok) {
+              member.gateStatus = 'passed';
+              this.store.upsertMember(swarm.id, member, { immediate: true });
+              finalizeTurn(false);
+              return;
+            }
+            const maxR = gate?.maxRetries ?? 2;
+            if ((member.gateRetries ?? 0) < maxR) {
+              member.gateRetries = (member.gateRetries ?? 0) + 1;
+              const retryPrompt = [
+                `Blind cross-family review retry ${member.gateRetries}/${maxR} (${rev.reviewerRuntime ?? 'reviewer'}/${rev.reviewerModel ?? '?'}):`,
+                rev.detail ? rev.detail.slice(0, 2200) : rev.summary,
+                'Address every finding above in your workspace and report once fixed.',
+              ].join('\n\n');
+              member.queuedMessages.push(retryPrompt);
+              finalizeTurn(true);
+            } else {
+              finalizeTurn(
+                false,
+                `Cross-family review gate failed after ${maxR} retries (${rev.summary}):\n${(rev.detail ?? '').slice(0, 1200)}`,
+              );
+            }
+          })
+          .catch((err) => {
+            this.activeReviews.delete(key);
+            if (
+              this.shuttingDown ||
+              member.killed ||
+              this.stopping.has(member) ||
+              swarm.members[member.name] !== member ||
+              member.threadId !== threadId
+            ) {
+              return;
+            }
+            finalizeTurn(false, `Cross-family review gate errored: ${(err as Error).message}`);
+          });
+      };
+
       let retryingGate = false;
       if (status === 'completed' && gate && member.gateStatus === 'pending' && latest?.kind !== 'question') {
         const missing = this.checkCompletionGate(swarm.id, member);
@@ -4943,9 +5354,13 @@ export class SwarmOrchestrator extends EventEmitter {
               status: res.ok ? 'completed' : 'failed',
             });
             if (res.ok) {
-              member.gateStatus = 'passed';
-              this.store.upsertMember(swarm.id, member, { immediate: true });
-              finalizeTurn(false);
+              if (gate.crossFamilyReview?.enabled) {
+                runCrossFamilyStage();
+              } else {
+                member.gateStatus = 'passed';
+                this.store.upsertMember(swarm.id, member, { immediate: true });
+                finalizeTurn(false);
+              }
               return;
             }
             const maxR = gate.maxRetries ?? 2;
@@ -4971,6 +5386,9 @@ export class SwarmOrchestrator extends EventEmitter {
               );
             }
           });
+          return;
+        } else if (gate.crossFamilyReview?.enabled) {
+          runCrossFamilyStage();
           return;
         }
       }

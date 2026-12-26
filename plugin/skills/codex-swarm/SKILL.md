@@ -16,7 +16,7 @@ You are `@coordinator` (Gemini), the Root of this swarm. Use the `agy-codex-swar
 ## Two-Surface UI Model
 
 - Open [Codex Swarm](sidecar://agy-codex-swarms/board/) for Board channel tabs, the Members org tree, Inspector diffs, Progress Reports, and the Graph of nested teams and docked overseers.
-- **Global Left-Sidebar Tab (`Codex Swarms`):** Fleet-level Command Center across *all* conversations (active swarms, `#group` worker badges, Global Graph Fleet Map & Grid, system alerts, global Approvals Inbox, storage stats, slide-over Inspect drawer, and unified Codex + Gemini + Claude **Usage & Drain**).
+- **Global Left-Sidebar Tab (`Command Center`):** Fleet-level Command Center across *all* conversations — **Fleet** cards & global Approvals Inbox (supporting both Codex and Claude interactive approvals), **Global Graph** (Fleet Map & Grid with 2-way and 3-way mixed-runtime emblems), **Usage & Drain** (unified Codex + Gemini + Claude 7d & 5h telemetry with on-demand Claude refresh), **Portfolio** (read-only Portfolio HQ & live rescan), and **Manual** (in-app usage guide & copyable recipes).
 
 ## Workflow
 
@@ -37,14 +37,14 @@ Use the published parameter names. Strict schemas reject unknown keys, including
 
 ### 2. Cost-Optimized Tiered Routing & Quota Guardrails
 Call `codex_swarm_add` (or `codex_swarm_add(batch: [...])`) for each member or sharded group.
-- **Runtime** — Set `runtime: "codex"`, `"gemini"`, or `"claude"`, or omit it for automatic model-based inference (`gpt-6.3-astra` -> Codex; `gemini-4-neon` / `gemini-helium` -> Gemini; `claude-opus-5-6` / `claude-sonnet-5-6` / `claude-haiku-5-5` or aliases `opus`/`sonnet`/`haiku` -> Claude).
+- **Runtime & Auto-Routing** — Set `runtime: "codex"`, `"gemini"`, `"claude"`, or **`"auto"`** (auto-picks the healthiest available runtime by live quota posture). Combine with `model_tier: "cheap" | "builder" | "top"` and `budget_guard: "off" | "warn" | "enforce"` (per-swarm via `codex_swarm_init` / `set_budget_guard`, or per-spawn override; `priority: "p0"` bypasses survival freeze for urgent checkpoints).
 - **Tiered Model Policy (`CLOSED-BRIEF-CHEAP-001` — avoid burning top-tier `xhigh`/`max` on routine tasks):**
-  - **Top tier (architecture, hard debugging, money/auth/data/migrations, shaders/3D, visual/video verification, merging, final judging):**
+  - **Top tier (`top` — architecture, hard debugging, money/auth/data/migrations, shaders/3D, visual/video verification, merging, final judging):**
     - **Codex — `gpt-6.3-astra`** (`effort: "high"` or `"xhigh"`, `"ultra"` only for genuinely deep/exhaustive problems): Best-in-class native vision/video/audio understanding, math, deep research, shaders/3D, and tough debugging.
     - **Claude — `claude-opus-5-6`** (`effort: "high"` default; reserve `"xhigh"`/`"max"` for critical blockers — `max` uses 5×+ quota): Complex architecture, multi-file refactors, security/code review, and cross-family judging.
     - **Gemini — `gemini-4-neon`** (`effort: "high"` or `"xhigh"`): Strategic direction, `sub_orchestrator` leads, overseers, critique, and writing.
-  - **Core builder tier (feature implementation, refactors, tests, parallel worktrees):**
-    - **Claude — `claude-sonnet-5-6`** (`effort: "medium"` default; `"high"` when tricky): Daily coding workhorse on your Claude subscription — strong first-pass quality with far lower weekly burn than Opus.
+  - **Core builder tier (`builder` — feature implementation, refactors, tests, parallel worktrees):**
+    - **Claude — `claude-opus-5-6` (`effort: "medium"`) & `claude-sonnet-5-6` (`effort: "medium"`)**: Under `NORMAL_OPTIMIZED`, Claude `builder` defaults to `claude-opus-5-6 (medium)`; under `CONSERVATION_MODE`, it automatically steps down to `claude-sonnet-5-6 (medium)`.
     - **Gemini — `gemini-4-neon`** (`effort: "medium"`): Balanced implementation and coordination.
     - **Codex — `gpt-6.3-astra`** (`effort: "medium"` or `"high"`): Balanced Codex coding & UI inspection.
   - **Fast / cheap tier (discovery, scouters, bounded red-test chores, monitors, mechanical scripts):**
@@ -62,8 +62,8 @@ Call `codex_swarm_add` (or `codex_swarm_add(batch: [...])`) for each member or s
 
 ### 3. Autonomous Continuous Improvement Bridge (`director-general` + `goal-persistent`)
 `Agy-Codex-Swarms` provides the execution harness (worktrees, channels, locks, artifacts, quota telemetry). Combine it with `/goal`, `director-general`, and `goal-persistent` for recursive, autonomous improvement:
-- **Cross-Family Anti-Goodhart Verification:** Assign implementation to one runtime family (e.g., Claude `claude-sonnet-5-6` / `claude-opus-5-6` or Codex `gpt-6.3-astra`) and run blind perceptual/runtime QA on a **different** family (e.g., Codex `gpt-6.3-astra` with `swarm_inspect_artifact(..., include_image=true)` for visual/UI/3D checks, or `claude-opus-5-6` for independent code/security sign-off).
-- **Automated Self-Repair Loops:** Set `completion_gate: { verify_command: "npm run typecheck && npm test", max_retries: 2 }` (plus `require_artifact` / `required_tags` / `visual_checklist`) so failing checks loop back to the worker automatically before waking `@coordinator`.
+- **Cross-Family Anti-Goodhart Verification:** Enable native `completion_gate.cross_family_review: { enabled: true, runtime: "auto_other", rubric?: "..." }` so after `verify_command` passes, a blind read-only reviewer from a **different** runtime family (e.g. Codex `gpt-6.3-astra` auditing Claude's diff + screenshots, or `claude-opus-5-6` auditing Codex's diff) renders `VERDICT: PASS | FAIL` and auto-retries the worker on `FAIL`.
+- **Automated Self-Repair Loops:** Set `completion_gate: { verify_command: "npm run typecheck && npm test", cross_family_review: { enabled: true }, max_retries: 2 }` (plus `require_artifact` / `required_tags` / `visual_checklist`) so failing checks or blind review critiques loop back automatically before waking `@coordinator`.
 - **RSI & Discard Memory:** Log hypotheses, measured deltas, and rejected approaches in `<project>-hq/telemetry/rsi_improvements.jsonl` and `governance/DISCARDS.json` (or pin hard-won constraints with `codex_swarm_control(action="pin_contract")`) so recycled or fresh workers never repeat failed experiments.
 - **Persistent Autonomy:** Run inside an Antigravity `/goal` loop (or alongside `wait-watcher.mjs` / `schedule`), parking idle completed workers (`kill_standby`) so 100% of active quota funnels into the true critical-path bottleneck until the Human Producer confirms the Golden Slice.
 

@@ -10,7 +10,7 @@ When the user asks to delegate to Codex, Gemini, or Claude workers or coordinate
     - **Claude — `claude-opus-5-6`** (`effort: "high"` default; `"xhigh"` / `"max"` only on critical blockers — note `max` burns 5×+ quota): Deep architecture, complex refactors, security/code review, and cross-family auditing against Codex/Gemini.
     - **Gemini — `gemini-4-neon`** (`effort: "high"` or `"xhigh"`): Strategic direction, `sub_orchestrator` team leads, overseers, critique, writing, and user-intent alignment.
   - **Core builder tier (everyday feature implementation, tests, refactors, parallel worktrees):**
-    - **Claude — `claude-sonnet-5-6`** (`effort: "medium"` default; `"high"` when tricky): Fast, high-accuracy daily coding workhorse on Claude subscription.
+    - **Claude — `claude-opus-5-6`** (`effort: "medium"` under `NORMAL_OPTIMIZED`; auto-steps down to **`claude-sonnet-5-6`** `effort: "medium"` under `CONSERVATION_MODE`): Primary daily coding builders on Claude Max 20x.
     - **Gemini — `gemini-4-neon`** (`effort: "medium"`): Everyday implementation, docs, and coordination without `xhigh` waste.
     - **Codex — `gpt-6.3-astra`** (`effort: "medium"` or `"high"`): Everyday Codex builds and visual/UI verification.
   - **Fast / cheap tier (quick discovery, scouters, bounded red-test chores, mechanical scripts, monitors):**
@@ -19,13 +19,14 @@ When the user asks to delegate to Codex, Gemini, or Claude workers or coordinate
   - **Strict prohibitions:**
     - Never enable Codex `service_tier: "fast"` (`2×` quota) without explicit user approval (or Pro 200 with >50% remaining on genuinely urgent tasks).
     - Do not silently fall back to deprecated/older models (`gpt-6.2-astra` or older, `sol`, `terra`, `luna`, `carbon`, `hydrogen`, `argon`, `claude-sonnet-4-6`). Instead, shift load to a healthier sibling runtime (`codex` / `claude` / `gemini`).
-- **Automatic Quota Posture Guardrails (check `codex_swarm_status`):**
-  - `NORMAL_OPTIMIZED` (`> 40%` left): follow tiered routing above; kill `[done]` workers immediately so idle contexts never bloat.
-  - `CONSERVATION_MODE` (`21%–40%` left, `> 45 min` to reset): cap `<= 2` active workers on that runtime, downgrade routine tasks to `claude-sonnet-5-6` / `claude-haiku-5-5` / `gemini-4-neon` (`medium`), and route new workstreams to the **healthiest runtime** across Codex, Claude, and Gemini.
+- **Automatic Quota Posture Guardrails & Auto-Routing (`runtime: "auto"`, `model_tier`, `budget_guard`):**
+  - Pass `runtime: "auto"` + `model_tier: "cheap" | "builder" | "top"` on `codex_swarm_add` to auto-select the healthiest runtime and tier-appropriate model/effort. Configure `budget_guard: "off" | "warn" | "enforce"` on `codex_swarm_init` or `codex_swarm_control(action="set_budget_guard")` (`priority: "p0"` overrides survival freeze for urgent checkpoints).
+  - `NORMAL_OPTIMIZED` (`> 40%` left): follow tiered routing above (`claude-opus-5-6` medium in Builder diario); kill `[done]` workers immediately so idle contexts never bloat.
+  - `CONSERVATION_MODE` (`21%–40%` left, `> 45 min` to reset): cap `<= 2` active workers on that runtime, step down Claude builders to `claude-sonnet-5-6 (medium)` and routine tasks to `claude-haiku-5-5` / `gemini-4-neon (medium)`, and route new workstreams to the **healthiest runtime** across Codex, Claude, and Gemini.
   - `PRE_RESET_SURGE` (`<= 45 min` to reset AND `>= 12%` left): unused quota expires at reset — spend it on the highest-ROI bottleneck sprint right now!
-  - `CRITICAL_SURVIVAL_MODE` (`<= 20%` left, `> 45 min` to reset): freeze new spawns on that runtime, shift work to healthier runtimes, and run only P0 checkpointing until reset.
+  - `CRITICAL_SURVIVAL_MODE` (`<= 20%` left, `> 45 min` to reset): freeze non-P0 spawns on that runtime, shift work to healthier runtimes, and run only P0 checkpointing until reset.
 - **Anti-Goodhart Cross-Family Verification & Bridge to `director-general` / `goal-persistent`:**
-  - Never let the same model family both build AND give final visual/UX sign-off on high-stakes slices. Build with one family (e.g. Claude Sonnet/Opus or Codex Astra) and inspect real runtime outputs/screenshots blind with a **different** family (e.g. Codex Astra vision or Claude Opus / Gemini Neon review).
+  - Never let the same model family both build AND give final visual/UX sign-off on high-stakes slices. Use `completion_gate.cross_family_review: { enabled: true, runtime: "auto_other" }` (alongside `verify_command`) so a different runtime family audits the diff and artifacts blind and auto-retries on `FAIL`.
   - For autonomous continuous improvement, pair `Agy-Codex-Swarms` with `/goal`, `director-general` (RSI ledger `rsi_improvements.jsonl`, permanent discard memory `DISCARDS.json`, Golden Slice gates), and `goal-persistent` (iterative rounds until commercial-grade bar). Use `Agy-Codex-Swarms` as the execution, worktree, verification-gate, and quota-observability layer.
 - Assign `group` and `focus`. Use `codex_swarm_add(batch: [...])` to fan out heterogeneous multi-runtime waves in a single call. Use `@#<group>` for team requests. For delegation, set `hierarchy` limits and assign each team a `sub_orchestrator`. Set `overseer_mode` for optional overseers.
 - Read and wait across all channels by default with `codex_swarm_read` and `codex_swarm_wait`. Narrow with `leads_only` or `channel`. Wait from the latest `since_seq` for 90 seconds (150 max); with `wait_for_all_idle: true`, urgent errors, approvals, questions, and split proposals still wake early (`wake_on_urgent: true` default). Killed workers are omitted from waits unless `include_killed: true`.

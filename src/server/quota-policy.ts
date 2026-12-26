@@ -1,4 +1,11 @@
-import type { QuotaBucketTelemetry, QuotaSnapshot, QuotaWindowTelemetry, WorkerRuntime } from './types.js';
+import type {
+  BudgetGuardMode,
+  ModelTier,
+  QuotaBucketTelemetry,
+  QuotaSnapshot,
+  QuotaWindowTelemetry,
+  WorkerRuntime,
+} from './types.js';
 
 export type QuotaBand =
   | 'NORMAL_OPTIMIZED'
@@ -32,10 +39,66 @@ export interface FleetQuotaPosture {
   surgeRuntimes: WorkerRuntime[];
 }
 
+export interface TierModelChoice {
+  model: string;
+  effort: string;
+}
+
+/**
+ * Default tiered model matrix under NORMAL_OPTIMIZED quota posture.
+ * Note: Under normal Claude Max posture, `claude-opus-5-6 (medium)` is enabled as daily builder
+ * alongside `claude-sonnet-5-6`; under CONSERVATION_MODE builders automatically step down to Sonnet 5.6.
+ */
+export const TIER_MODEL_MAP: Record<WorkerRuntime, Record<ModelTier, TierModelChoice>> = {
+  codex: {
+    cheap: { model: 'gpt-6.3-astra', effort: 'low' },
+    builder: { model: 'gpt-6.3-astra', effort: 'medium' },
+    top: { model: 'gpt-6.3-astra', effort: 'xhigh' },
+  },
+  gemini: {
+    cheap: { model: 'gemini-helium', effort: 'medium' },
+    builder: { model: 'gemini-4-neon', effort: 'medium' },
+    top: { model: 'gemini-4-neon', effort: 'high' },
+  },
+  claude: {
+    cheap: { model: 'claude-haiku-5-5', effort: 'low' },
+    builder: { model: 'claude-opus-5-6', effort: 'medium' },
+    top: { model: 'claude-opus-5-6', effort: 'high' },
+  },
+};
+
+/** Step-down matrix applied when a runtime enters CONSERVATION_MODE for non-top tasks. */
+export const CONSERVATION_MODEL_MAP: Record<WorkerRuntime, Record<ModelTier, TierModelChoice>> = {
+  codex: {
+    cheap: { model: 'gpt-6.3-astra', effort: 'low' },
+    builder: { model: 'gpt-6.3-astra', effort: 'medium' },
+    top: { model: 'gpt-6.3-astra', effort: 'high' },
+  },
+  gemini: {
+    cheap: { model: 'gemini-helium', effort: 'low' },
+    builder: { model: 'gemini-4-neon', effort: 'medium' },
+    top: { model: 'gemini-4-neon', effort: 'high' },
+  },
+  claude: {
+    cheap: { model: 'claude-haiku-5-5', effort: 'low' },
+    builder: { model: 'claude-sonnet-5-6', effort: 'medium' },
+    top: { model: 'claude-opus-5-6', effort: 'high' },
+  },
+};
+
 const PRE_RESET_WINDOW_SEC = 45 * 60;
 const PRE_RESET_MIN_REMAINING_PCT = 12;
 const CONSERVATION_THRESHOLD_PCT = 40;
 const CRITICAL_THRESHOLD_PCT = 20;
+export const CONSERVATION_MAX_ACTIVE_WORKERS = 2;
+
+const BAND_PRIORITY: Record<QuotaBand, number> = {
+  PRE_RESET_SURGE: 4,
+  NORMAL_OPTIMIZED: 3,
+  UNKNOWN: 2,
+  CONSERVATION_MODE: 1,
+  CRITICAL_SURVIVAL_MODE: 0,
+};
 
 function pickLimitingWindow(bucket: QuotaBucketTelemetry | null | undefined): QuotaWindowTelemetry | null {
   if (!bucket || !Array.isArray(bucket.windows) || bucket.windows.length === 0) return null;
@@ -126,8 +189,8 @@ function evaluateRuntime(
       minRemainingPct: rem,
       limitingWindow: limiting.label,
       secondsUntilReset: resetSec,
-      recommendedMaxWorkers: 2,
-      guidance: `${runtime} ${limiting.label} at ${Math.round(rem)}% left (resets in ${formatResetShort(resetSec)}) — CONSERVATION_MODE: cap <=2 active workers, downgrade routine tasks to cheaper tier/effort, kill idle done workers.`,
+      recommendedMaxWorkers: CONSERVATION_MAX_ACTIVE_WORKERS,
+      guidance: `${runtime} ${limiting.label} at ${Math.round(rem)}% left (resets in ${formatResetShort(resetSec)}) — CONSERVATION_MODE: cap <=2 active workers, step down routine builders (e.g. Sonnet 5.6 / Neon medium), kill idle done workers.`,
     };
   }
 
@@ -138,7 +201,7 @@ function evaluateRuntime(
     limitingWindow: limiting.label,
     secondsUntilReset: resetSec,
     recommendedMaxWorkers: null,
-    guidance: `${runtime} ${limiting.label} at ${Math.round(rem)}% left — NORMAL_OPTIMIZED: keep tiered routing (cheap tier for mechanical/discovery, top tier for architecture/hard bugs/visual/judging).`,
+    guidance: `${runtime} ${limiting.label} at ${Math.round(rem)}% left — NORMAL_OPTIMIZED: tiered routing active (Haiku/Helium cheap, Opus/Sonnet/Neon/Astra builders, top tier for architecture/hard bugs/visual/judging).`,
   };
 }
 
@@ -151,7 +214,6 @@ export function evaluateQuotaPosture(quota: QuotaSnapshot | null | undefined): F
   const ranked = all
     .filter((p) => p.minRemainingPct !== null)
     .sort((a, b) => {
-      // Prioritize surge runtimes first, then highest remaining headroom
       const aSurge = a.band === 'PRE_RESET_SURGE' ? 1 : 0;
       const bSurge = b.band === 'PRE_RESET_SURGE' ? 1 : 0;
       if (aSurge !== bSurge) return bSurge - aSurge;
@@ -165,6 +227,269 @@ export function evaluateQuotaPosture(quota: QuotaSnapshot | null | undefined): F
       .filter((p) => p.band === 'CONSERVATION_MODE' || p.band === 'CRITICAL_SURVIVAL_MODE')
       .map((p) => p.runtime),
     surgeRuntimes: all.filter((p) => p.band === 'PRE_RESET_SURGE').map((p) => p.runtime),
+  };
+}
+
+export function rankAvailableRuntimes(
+  availableRuntimes: WorkerRuntime[],
+  posture: FleetQuotaPosture,
+  activeCountByRuntime: Partial<Record<WorkerRuntime, number>> = {},
+  batchSize = 1,
+): WorkerRuntime[] {
+  const unique = [...new Set(availableRuntimes)];
+  const tieOrder: Record<WorkerRuntime, number> = { claude: 0, codex: 1, gemini: 2 };
+  return unique.sort((a, b) => {
+    const pa = posture.runtimes[a];
+    const pb = posture.runtimes[b];
+    const aOverCap =
+      pa.band === 'CONSERVATION_MODE' && (activeCountByRuntime[a] ?? 0) + batchSize > CONSERVATION_MAX_ACTIVE_WORKERS
+        ? 1
+        : 0;
+    const bOverCap =
+      pb.band === 'CONSERVATION_MODE' && (activeCountByRuntime[b] ?? 0) + batchSize > CONSERVATION_MAX_ACTIVE_WORKERS
+        ? 1
+        : 0;
+    if (aOverCap !== bOverCap) return aOverCap - bOverCap;
+    const bandDiff = BAND_PRIORITY[pb.band] - BAND_PRIORITY[pa.band];
+    if (bandDiff !== 0) return bandDiff;
+    const remDiff = (pb.minRemainingPct ?? 50) - (pa.minRemainingPct ?? 50);
+    if (Math.abs(remDiff) > 0.5) return remDiff;
+    return tieOrder[a] - tieOrder[b];
+  });
+}
+
+export function modelForTier(runtime: WorkerRuntime, tier: ModelTier, band?: QuotaBand): TierModelChoice {
+  const table = band === 'CONSERVATION_MODE' || band === 'CRITICAL_SURVIVAL_MODE' ? CONSERVATION_MODEL_MAP : TIER_MODEL_MAP;
+  return { ...table[runtime][tier] };
+}
+
+export interface AutoRoutingInput {
+  quota: QuotaSnapshot | null | undefined;
+  availableRuntimes: WorkerRuntime[];
+  requestedRuntime?: WorkerRuntime | 'auto';
+  requestedModel?: string;
+  requestedEffort?: string;
+  modelTier?: ModelTier;
+  budgetGuard?: BudgetGuardMode;
+  activeCountByRuntime?: Partial<Record<WorkerRuntime, number>>;
+  batchSize?: number;
+  priority?: 'p0' | 'normal';
+  /** Inferred runtime if requestedModel was given without explicit runtime. */
+  inferredRuntime?: WorkerRuntime;
+}
+
+export interface AutoRoutingDecision {
+  runtime: WorkerRuntime;
+  model?: string;
+  effort?: string;
+  tier: ModelTier;
+  reroutedFrom?: WorkerRuntime;
+  warnings: string[];
+  blockedReason?: string;
+}
+
+export function resolveAutoRoutingAndBudget(input: AutoRoutingInput): AutoRoutingDecision {
+  const posture = evaluateQuotaPosture(input.quota);
+  const avail: WorkerRuntime[] =
+    input.availableRuntimes.length > 0 ? input.availableRuntimes : ['codex', 'gemini', 'claude'];
+  const active = input.activeCountByRuntime ?? {};
+  const batchSize = Math.max(1, input.batchSize ?? 1);
+  const guard: BudgetGuardMode = input.budgetGuard ?? 'off';
+  const tier: ModelTier = input.modelTier ?? 'builder';
+  const priority = input.priority ?? 'normal';
+  const warnings: string[] = [];
+
+  const ranked = rankAvailableRuntimes(avail, posture, active, batchSize);
+  const isAuto = input.requestedRuntime === 'auto';
+  const explicitModel = input.requestedModel?.trim() || undefined;
+  const explicitEffort = input.requestedEffort?.trim() || undefined;
+
+  let targetRuntime: WorkerRuntime;
+  let chosenModel = explicitModel;
+  let chosenEffort = explicitEffort;
+  let reroutedFrom: WorkerRuntime | undefined;
+
+  if (isAuto) {
+    targetRuntime = ranked[0] ?? 'codex';
+    const band = posture.runtimes[targetRuntime].band;
+    const choice = modelForTier(targetRuntime, tier, band);
+    chosenModel = chosenModel ?? choice.model;
+    chosenEffort = chosenEffort ?? choice.effort;
+    if (band === 'CONSERVATION_MODE' || band === 'CRITICAL_SURVIVAL_MODE') {
+      warnings.push(`runtime=auto selected ${targetRuntime} (${band}) — no healthier available runtime.`);
+    }
+  } else {
+    targetRuntime = (input.requestedRuntime && input.requestedRuntime !== 'auto'
+      ? input.requestedRuntime
+      : input.inferredRuntime ?? 'codex');
+    if (!chosenModel && input.modelTier) {
+      const choice = modelForTier(targetRuntime, tier, posture.runtimes[targetRuntime].band);
+      chosenModel = choice.model;
+      chosenEffort = chosenEffort ?? choice.effort;
+    }
+  }
+
+  if (guard === 'off') {
+    return { runtime: targetRuntime, model: chosenModel, effort: chosenEffort, tier, warnings };
+  }
+
+  const targetPosture = posture.runtimes[targetRuntime];
+  const healthyFallback = ranked.find(
+    (rt) =>
+      rt !== targetRuntime &&
+      posture.runtimes[rt].band !== 'CRITICAL_SURVIVAL_MODE' &&
+      !(
+        posture.runtimes[rt].band === 'CONSERVATION_MODE' &&
+        (active[rt] ?? 0) + batchSize > CONSERVATION_MAX_ACTIVE_WORKERS
+      ),
+  );
+
+  // 1. CRITICAL_SURVIVAL_MODE (<=20% left and >45m to reset)
+  if (targetPosture.band === 'CRITICAL_SURVIVAL_MODE' && priority !== 'p0') {
+    if (guard === 'warn') {
+      warnings.push(
+        `[budget_guard=warn] ${targetPosture.guidance}${healthyFallback ? ` Consider routing to ${healthyFallback}.` : ''}`,
+      );
+    } else if (guard === 'enforce') {
+      if (healthyFallback && (!explicitModel || isAuto)) {
+        reroutedFrom = targetRuntime;
+        targetRuntime = healthyFallback;
+        const choice = modelForTier(targetRuntime, tier, posture.runtimes[targetRuntime].band);
+        chosenModel = choice.model;
+        chosenEffort = explicitEffort ?? choice.effort;
+        warnings.push(
+          `[budget_guard=enforce] Rerouted from ${reroutedFrom} (CRITICAL_SURVIVAL_MODE) to healthier ${targetRuntime} (${chosenModel}, ${chosenEffort}).`,
+        );
+      } else {
+        const hint = healthyFallback
+          ? `Retry with runtime="auto" or runtime="${healthyFallback}", or set priority="p0" for urgent checkpointing.`
+          : 'No healthy sibling runtime available; wait for reset or set priority="p0".';
+        return {
+          runtime: targetRuntime,
+          model: chosenModel,
+          effort: chosenEffort,
+          tier,
+          warnings,
+          blockedReason: `Blocked by budget_guard=enforce: ${targetPosture.guidance} ${hint}`,
+        };
+      }
+    }
+  }
+
+  // 2. CONSERVATION_MODE (21%-40% left and >45m to reset)
+  const finalPosture = posture.runtimes[targetRuntime];
+  if (finalPosture.band === 'CONSERVATION_MODE') {
+    const projectedActive = (active[targetRuntime] ?? 0) + batchSize;
+    if (projectedActive > CONSERVATION_MAX_ACTIVE_WORKERS && priority !== 'p0') {
+      const sibling = ranked.find(
+        (rt) =>
+          rt !== targetRuntime &&
+          posture.runtimes[rt].band !== 'CRITICAL_SURVIVAL_MODE' &&
+          !(
+            posture.runtimes[rt].band === 'CONSERVATION_MODE' &&
+            (active[rt] ?? 0) + batchSize > CONSERVATION_MAX_ACTIVE_WORKERS
+          ),
+      );
+      if (guard === 'warn') {
+        warnings.push(
+          `[budget_guard=warn] ${targetRuntime} is in CONSERVATION_MODE (${projectedActive} active > cap ${CONSERVATION_MAX_ACTIVE_WORKERS}).${sibling ? ` Consider shifting load to ${sibling}.` : ''}`,
+        );
+      } else if (guard === 'enforce') {
+        if (sibling && (!explicitModel || isAuto)) {
+          reroutedFrom = targetRuntime;
+          targetRuntime = sibling;
+          const choice = modelForTier(targetRuntime, tier, posture.runtimes[targetRuntime].band);
+          chosenModel = choice.model;
+          chosenEffort = explicitEffort ?? choice.effort;
+          warnings.push(
+            `[budget_guard=enforce] ${reroutedFrom} hit CONSERVATION_MODE cap (${CONSERVATION_MAX_ACTIVE_WORKERS}); rerouted to ${targetRuntime} (${chosenModel}, ${chosenEffort}).`,
+          );
+        } else {
+          return {
+            runtime: targetRuntime,
+            model: chosenModel,
+            effort: chosenEffort,
+            tier,
+            warnings,
+            blockedReason: `Blocked by budget_guard=enforce: ${targetRuntime} is in CONSERVATION_MODE (cap <=${CONSERVATION_MAX_ACTIVE_WORKERS} active workers, projected ${projectedActive}). Kill idle workers, route to ${sibling ?? 'another runtime'}, or set priority="p0".`,
+          };
+        }
+      }
+    } else if (guard === 'enforce' && tier !== 'top') {
+      // Step down expensive effort / builder model on constrained runtime
+      const stepped = modelForTier(targetRuntime, tier, 'CONSERVATION_MODE');
+      if (!explicitModel) {
+        chosenModel = stepped.model;
+      } else if (targetRuntime === 'claude' && chosenModel === 'claude-opus-5-6' && input.modelTier === 'builder') {
+        chosenModel = 'claude-sonnet-5-6';
+        warnings.push('[budget_guard=enforce] Stepped down Claude builder from claude-opus-5-6 to claude-sonnet-5-6 under CONSERVATION_MODE.');
+      }
+      if (chosenEffort && /^(xhigh|max|ultra)$/i.test(chosenEffort)) {
+        chosenEffort = stepped.effort;
+        warnings.push(`[budget_guard=enforce] Stepped down ${targetRuntime} effort to "${chosenEffort}" under CONSERVATION_MODE.`);
+      }
+    }
+  }
+
+  return {
+    runtime: targetRuntime,
+    model: chosenModel,
+    effort: chosenEffort,
+    tier,
+    reroutedFrom,
+    warnings,
+  };
+}
+
+export function pickCrossFamilyReviewer(opts: {
+  authorRuntime: WorkerRuntime;
+  availableRuntimes: WorkerRuntime[];
+  preferredRuntime?: WorkerRuntime | 'auto_other';
+  model?: string;
+  effort?: string;
+  quota?: QuotaSnapshot | null;
+}): { runtime: WorkerRuntime; model: string; effort: string } | null {
+  const posture = evaluateQuotaPosture(opts.quota);
+  const others = [...new Set(opts.availableRuntimes)].filter((rt) => rt !== opts.authorRuntime);
+  if (others.length === 0) return null;
+
+  let chosen: WorkerRuntime | undefined;
+  if (opts.preferredRuntime && opts.preferredRuntime !== 'auto_other') {
+    if (opts.preferredRuntime === opts.authorRuntime) {
+      throw new Error(
+        `cross_family_review runtime ("${opts.preferredRuntime}") must differ from author runtime ("${opts.authorRuntime}").`,
+      );
+    }
+    if (others.includes(opts.preferredRuntime)) chosen = opts.preferredRuntime;
+  }
+
+  if (!chosen) {
+    // Prefer strongest cross-family reviewer while respecting quota posture
+    const ranked = rankAvailableRuntimes(others, posture);
+    // If Claude authored and Codex is healthy (not critical), prefer Codex Astra for vision/code judging
+    if (opts.authorRuntime === 'claude' && others.includes('codex') && posture.runtimes.codex.band !== 'CRITICAL_SURVIVAL_MODE') {
+      chosen = 'codex';
+    } else if (opts.authorRuntime === 'codex' && others.includes('claude') && posture.runtimes.claude.band !== 'CRITICAL_SURVIVAL_MODE') {
+      chosen = 'claude';
+    } else {
+      chosen = ranked[0];
+    }
+  }
+
+  const band = posture.runtimes[chosen].band;
+  const defaults =
+    chosen === 'claude'
+      ? band === 'CONSERVATION_MODE'
+        ? { model: 'claude-sonnet-5-6', effort: 'high' }
+        : { model: 'claude-opus-5-6', effort: 'high' }
+      : chosen === 'codex'
+        ? { model: 'gpt-6.3-astra', effort: band === 'CONSERVATION_MODE' ? 'medium' : 'high' }
+        : { model: 'gemini-4-neon', effort: 'high' };
+
+  return {
+    runtime: chosen,
+    model: opts.model?.trim() || defaults.model,
+    effort: opts.effort?.trim() || defaults.effort,
   };
 }
 

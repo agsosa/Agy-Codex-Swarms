@@ -446,7 +446,7 @@ function renderSanctuaryCard(d: UsageAnalyticsResponse, s: UsageViewState, rt: R
     subLine = hrs >= 24 ? `≈ ${(hrs / 24).toFixed(1)} days at this pace` : `≈ ${Math.max(1, Math.round(hrs))}h at this pace`;
     const rateStr = win7d.drainRatePerHour != null ? `${fmtRate(win7d.drainRatePerHour)} per active hour` : 'this pace';
     subHint = `At ${rateStr}, ${fmtTrimPct(remPct, precision)} lasts about ${Math.round(hrs)} active hours.`;
-  } else if (rt === 'codex' && win5h) {
+  } else if ((rt === 'codex' || rt === 'claude') && win5h) {
     const rem5 = fmtTrimPct(win5h.remainingPercent, win5h.precision ?? 'float');
     subLine = `${rem5} left · 5h quota`;
     subHint = `5h quota resets in ${fmtDurSec(win5h.secondsUntilReset)}`;

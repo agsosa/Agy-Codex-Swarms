@@ -331,7 +331,9 @@ for (const action of ['kill', 'shutdown', 'timeout'] as const) {
         assert.ok(!existsSync(cwd), result.worktreeNote);
       }
     } else if (action === 'timeout') {
-      t.mock.timers.tick(5250);
+      t.mock.timers.tick(5000);
+      await Promise.resolve();
+      t.mock.timers.tick(300);
       t.mock.timers.reset();
     } else {
       await orch.shutdown();

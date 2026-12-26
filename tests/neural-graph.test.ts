@@ -138,10 +138,14 @@ test('messagePullStrength increases smoothly with exchanges and caps cleanly', (
   assert.equal(k500, 0.022);
 });
 
-test('teamRuntimeMix classifies pure codex, pure gemini, and mixed teams', () => {
+test('teamRuntimeMix classifies pure runtimes, 2-way pairs, and 3-way mixed teams', () => {
   assert.equal(teamRuntimeMix(['codex', 'codex']), 'codex');
   assert.equal(teamRuntimeMix(['gemini', 'gemini']), 'gemini');
-  assert.equal(teamRuntimeMix(['codex', 'gemini']), 'mixed');
+  assert.equal(teamRuntimeMix(['claude', 'claude']), 'claude');
+  assert.equal(teamRuntimeMix(['codex', 'gemini']), 'codex+gemini');
+  assert.equal(teamRuntimeMix(['codex', 'claude']), 'codex+claude');
+  assert.equal(teamRuntimeMix(['gemini', 'claude']), 'gemini+claude');
+  assert.equal(teamRuntimeMix(['codex', 'gemini', 'claude']), 'all3');
   assert.equal(teamRuntimeMix([]), 'codex');
 });
 
