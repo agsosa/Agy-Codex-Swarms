@@ -237,13 +237,95 @@ export function createSignalCleanupGuard(
   };
 }
 
-function shellQuote(arg: string): string {
+export class CcRunArgError extends Error {
+  readonly exitCode = 2;
+  readonly showUsage: boolean;
+
+  constructor(message: string, showUsage = false) {
+    super(message);
+    this.name = 'CcRunArgError';
+    this.showUsage = showUsage;
+  }
+}
+
+const VALID_PROJECT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export function validateProjectSlug(raw: string): string {
+  const normalized = String(raw ?? '').trim().toLowerCase();
+  if (!normalized || CONTROL_CHAR_RE.test(normalized) || !VALID_PROJECT_SLUG_RE.test(normalized)) {
+    throw new CcRunArgError(
+      `cc-run: invalid project slug "${raw}". Use lowercase alphanumeric characters, hyphens, or underscores (e.g. bay9, brielu, mmorpg-assets-3d).`,
+    );
+  }
+  return normalized;
+}
+
+/**
+ * Strictly validate `--traer <relpath>` to prevent path traversal, absolute path escapes,
+ * null/control byte injection, and leading `-` CLI option injection into `remote-run`/`rsync`.
+ */
+export function validateTraerRelPath(raw: string): string {
+  if (typeof raw !== 'string') {
+    throw new CcRunArgError('cc-run: invalid --traer path: must be a non-empty relative path.');
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw new CcRunArgError('cc-run: invalid --traer path: control characters and null bytes are not allowed.');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new CcRunArgError('cc-run: invalid --traer path: cannot be empty.');
+  }
+  if (trimmed.startsWith('-')) {
+    throw new CcRunArgError(`cc-run: invalid --traer path "${trimmed}": leading "-" is not allowed (option injection).`);
+  }
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[A-Za-z]:/.test(trimmed)) {
+    throw new CcRunArgError(`cc-run: invalid --traer path "${trimmed}": absolute paths are not allowed.`);
+  }
+  if (trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    throw new CcRunArgError(`cc-run: invalid --traer path "${trimmed}": home-relative paths are not allowed.`);
+  }
+  if (trimmed.includes('\\')) {
+    throw new CcRunArgError(`cc-run: invalid --traer path "${trimmed}": backslashes are not allowed; use POSIX "/" relative paths.`);
+  }
+
+  const withoutTrailingSlash = trimmed.replace(/\/+$/, '');
+  if (!withoutTrailingSlash) {
+    throw new CcRunArgError(`cc-run: invalid --traer path "${trimmed}": must be a non-empty relative path.`);
+  }
+
+  const rawSegments = withoutTrailingSlash.split('/');
+  const cleanSegments: string[] = [];
+  for (const seg of rawSegments) {
+    if (seg === '..') {
+      throw new CcRunArgError(`cc-run: invalid --traer path "${trimmed}": path traversal ("..") is not allowed.`);
+    }
+    if (seg === '' || seg === '.') continue;
+    cleanSegments.push(seg);
+  }
+  if (cleanSegments.length === 0) {
+    throw new CcRunArgError(`cc-run: invalid --traer path "${trimmed}": must target a relative subpath, not "." or empty.`);
+  }
+  return cleanSegments.join('/');
+}
+
+export function shellQuote(arg: string): string {
+  if (arg.includes('\0')) {
+    throw new CcRunArgError('cc-run: command arguments cannot contain null bytes.');
+  }
+  if (arg.length === 0) return "''";
   if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(arg)) return arg;
   return "'" + arg.replace(/'/g, "'\\''") + "'";
 }
 
 export function buildShellCommand(args: string[]): string {
-  if (args.length === 1) return args[0];
+  if (args.length === 0) return '';
+  if (args.length === 1) {
+    if (args[0].includes('\0')) {
+      throw new CcRunArgError('cc-run: command arguments cannot contain null bytes.');
+    }
+    return args[0].length === 0 ? "''" : args[0];
+  }
   return args.map(shellQuote).join(' ');
 }
 
@@ -287,12 +369,13 @@ export function buildExecutionPlan(opts: {
 
   const proj = config.projects.find((p) => p.id === parsed.project);
   const warnings = [...recommendation.warnings];
-  const traerFlags = parsed.traer.flatMap((r) => ['--traer', r]);
+  const validatedTraer = parsed.traer.map(validateTraerRelPath);
+  const traerFlags = validatedTraer.flatMap((r) => ['--traer', r]);
   const remoteRunBin = join(home, '.local', 'bin', 'remote-run');
   const brieluRemotoBin = join(home, '.cache', 'brielu-v3', 'remoto.sh');
 
   if (target === 'gcp-gpu') {
-    if (parsed.traer.length === 0) {
+    if (validatedTraer.length === 0) {
       warnings.push(
         'GPU L4 sin --traer: acordate de pasar --traer <ruta> o guardar resultados antes de apagar/cambiar la máquina.',
       );
@@ -303,7 +386,7 @@ export function buildExecutionPlan(opts: {
       target,
       pool,
       repo: parsed.repo,
-      traer: parsed.traer,
+      traer: validatedTraer,
       bin: remoteRunBin,
       args: ['--placa', ...traerFlags, parsed.repo, parsed.shellCommand],
       cwd: parsed.repo,
@@ -321,7 +404,7 @@ export function buildExecutionPlan(opts: {
       target,
       pool,
       repo: parsed.repo,
-      traer: parsed.traer,
+      traer: validatedTraer,
       bin: useBrielu ? brieluRemotoBin : remoteRunBin,
       args: [...traerFlags, parsed.repo, parsed.shellCommand],
       cwd: parsed.repo,
@@ -343,7 +426,7 @@ export function buildExecutionPlan(opts: {
       target,
       pool,
       repo: parsed.repo,
-      traer: parsed.traer,
+      traer: validatedTraer,
       bin: remoteRunBin,
       args: ['--vps', ...traerFlags, parsed.repo, parsed.shellCommand],
       cwd: parsed.repo,
@@ -370,7 +453,7 @@ export function buildExecutionPlan(opts: {
       target: 'local',
       pool,
       repo: parsed.repo,
-      traer: parsed.traer,
+      traer: validatedTraer,
       bin: '/usr/bin/systemd-run',
       args: [
         '--user',
@@ -404,7 +487,7 @@ export function buildExecutionPlan(opts: {
     target: 'local',
     pool,
     repo: parsed.repo,
-    traer: parsed.traer,
+    traer: validatedTraer,
     bin: '/usr/bin/nice',
     args: ['-n', '10', ...innerCmd],
     cwd: parsed.repo,
@@ -414,37 +497,49 @@ export function buildExecutionPlan(opts: {
   };
 }
 
-function usage(): never {
-  console.error(
-    [
-      'cc-run — Unified Compute Runner (PC cgroups + Google Cloud CPU/GPU + Carbon VPS)',
-      'Usage:',
-      '  cc-run <project> <light|heavy-cpu|heavy-gpu|auto> [options] -- <cmd...>',
-      "  cc-run <project> <light|heavy-cpu|heavy-gpu|auto> [options] <repo> '<cmd>'",
-      '',
-      'Options:',
-      '  --repo <dir>             Repository / working directory (default: current directory)',
-      '  --traer <relpath>        Bring back output path from remote cloud VM (repeatable)',
-      '  --target <target>        Override target (gcp-cpu|gcp-gpu|vps|local)',
-      '  --holder <name>          Lease holder label (default: cc-run-<pid>)',
-      '  --tool <name>            Caller tool tag (default: cli)',
-      '  --ttl <sec>              Lease TTL seconds (default: 3600)',
-      '  --wait <sec>             Max wait seconds for busy pool (default: 600)',
-      '  --allow-local-fallback   If cloud returns exit 75 (unavailable), retry bounded on local PC',
-      '  --dry-run                Print resolved target, pool, cgroup limits & command without executing',
-      '  --json                   JSON output for --dry-run',
-    ].join('\n'),
-  );
-  process.exit(2);
+const USAGE_TEXT = [
+  'cc-run — Unified Compute Runner (PC cgroups + Google Cloud CPU/GPU + Carbon VPS)',
+  'Usage:',
+  '  cc-run <project> <light|heavy-cpu|heavy-gpu|auto> [options] -- <cmd...>',
+  "  cc-run <project> <light|heavy-cpu|heavy-gpu|auto> [options] <repo> '<cmd>'",
+  '',
+  'Options:',
+  '  --repo <dir>             Repository / working directory (default: current directory)',
+  '  --traer <relpath>        Bring back output path from remote cloud VM (repeatable)',
+  '  --target <target>        Override target (gcp-cpu|gcp-gpu|vps|local)',
+  '  --holder <name>          Lease holder label (default: cc-run-<pid>)',
+  '  --tool <name>            Caller tool tag (default: cli)',
+  '  --ttl <sec>              Lease TTL seconds (default: 3600, clamped 30..86400)',
+  '  --wait <sec>             Max wait seconds for busy pool (default: 600, clamped 0..86400)',
+  '  --allow-local-fallback   If cloud returns exit 75 (unavailable), retry bounded on local PC',
+  '  --dry-run                Print resolved target, pool, cgroup limits & command without executing',
+  '  --json                   JSON output for --dry-run',
+].join('\n');
+
+function clampArgSeconds(raw: string | undefined, flag: string, fallback: number, min: number, max: number): number {
+  if (raw === undefined) {
+    throw new CcRunArgError(`cc-run: missing value for ${flag}.`, true);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
 }
 
 export function parseCcRunArgs(argv: string[], defaultCwd = process.cwd()): CcRunParsedArgs {
-  if (argv.length < 2 || argv[0] === '-h' || argv[0] === '--help') usage();
+  if (argv.length < 2 || argv[0] === '-h' || argv[0] === '--help') {
+    throw new CcRunArgError('cc-run: expected <project> <profile> and a command.', true);
+  }
   const dashIdx = argv.indexOf('--');
   const head = dashIdx >= 0 ? argv.slice(0, dashIdx) : argv;
   const rest = dashIdx >= 0 ? argv.slice(dashIdx + 1) : [];
 
-  const project = head[0].trim().toLowerCase();
+  if (head.length < 2) {
+    throw new CcRunArgError('cc-run: expected <project> and <profile> before "--".', true);
+  }
+
+  const project = validateProjectSlug(head[0]);
   const profileRaw = head[1].trim().toLowerCase();
   if (
     profileRaw !== 'light' &&
@@ -452,8 +547,7 @@ export function parseCcRunArgs(argv: string[], defaultCwd = process.cwd()): CcRu
     profileRaw !== 'heavy-gpu' &&
     profileRaw !== 'auto'
   ) {
-    console.error(`cc-run: invalid profile "${head[1]}". Use light, heavy-cpu, heavy-gpu, or auto.`);
-    process.exit(2);
+    throw new CcRunArgError(`cc-run: invalid profile "${head[1]}". Use light, heavy-cpu, heavy-gpu, or auto.`);
   }
   const profile: ComputeProfile = profileRaw;
 
@@ -473,25 +567,36 @@ export function parseCcRunArgs(argv: string[], defaultCwd = process.cwd()): CcRu
     const a = head[i];
     if (a === '--traer') {
       const v = head[++i];
-      if (!v) usage();
-      traer.push(v.replace(/\/+$/, ''));
+      if (v === undefined) {
+        throw new CcRunArgError('cc-run: missing value for --traer.', true);
+      }
+      traer.push(validateTraerRelPath(v));
     } else if (a === '--repo') {
       const v = head[++i];
-      if (!v) usage();
+      if (!v || !v.trim() || CONTROL_CHAR_RE.test(v)) {
+        throw new CcRunArgError('cc-run: invalid or missing value for --repo.', true);
+      }
       repo = resolve(v);
     } else if (a === '--target') {
       const v = head[++i];
-      if (v !== 'gcp-cpu' && v !== 'gcp-gpu' && v !== 'vps' && v !== 'local') usage();
+      if (v !== 'gcp-cpu' && v !== 'gcp-gpu' && v !== 'vps' && v !== 'local') {
+        throw new CcRunArgError(`cc-run: invalid --target "${v ?? ''}". Use gcp-cpu, gcp-gpu, vps, or local.`, true);
+      }
       forceTarget = v;
     } else if (a === '--holder') {
-      holder = head[++i] || holder;
+      const v = head[++i];
+      if (v === undefined) throw new CcRunArgError('cc-run: missing value for --holder.', true);
+      const clean = v.replace(CONTROL_CHAR_RE, '').trim().slice(0, 64);
+      if (clean) holder = clean;
     } else if (a === '--tool') {
-      tool = head[++i] || tool;
+      const v = head[++i];
+      if (v === undefined) throw new CcRunArgError('cc-run: missing value for --tool.', true);
+      const clean = v.replace(CONTROL_CHAR_RE, '').trim().slice(0, 32);
+      if (clean) tool = clean;
     } else if (a === '--ttl') {
-      ttlSeconds = Number(head[++i]) || 3600;
+      ttlSeconds = clampArgSeconds(head[++i], '--ttl', 3600, 30, 86400);
     } else if (a === '--wait') {
-      const parsedWait = Number(head[++i]);
-      if (Number.isFinite(parsedWait) && parsedWait >= 0) waitSeconds = parsedWait;
+      waitSeconds = clampArgSeconds(head[++i], '--wait', 600, 0, 86400);
     } else if (a === '--dry-run') {
       dryRun = true;
     } else if (a === '--json') {
@@ -499,8 +604,7 @@ export function parseCcRunArgs(argv: string[], defaultCwd = process.cwd()): CcRu
     } else if (a === '--allow-local-fallback') {
       allowLocalFallback = true;
     } else if (a.startsWith('--')) {
-      console.error(`cc-run: unknown option "${a}"`);
-      process.exit(2);
+      throw new CcRunArgError(`cc-run: unknown option "${a}"`);
     } else {
       positional.push(a);
     }
@@ -510,19 +614,34 @@ export function parseCcRunArgs(argv: string[], defaultCwd = process.cwd()): CcRu
   let shellCommand: string;
   if (rest.length > 0) {
     if (positional.length === 1 && repo === defaultCwd) {
+      if (CONTROL_CHAR_RE.test(positional[0])) {
+        throw new CcRunArgError('cc-run: invalid repo path.');
+      }
       repo = resolve(positional[0]);
+    }
+    if (rest.some((tok) => tok.includes('\0'))) {
+      throw new CcRunArgError('cc-run: command arguments cannot contain null bytes.');
     }
     commandArgs = rest;
     shellCommand = buildShellCommand(rest);
   } else if (positional.length === 2) {
+    if (CONTROL_CHAR_RE.test(positional[0]) || positional[1].includes('\0')) {
+      throw new CcRunArgError('cc-run: invalid characters in repo or command.');
+    }
+    if (!positional[1].trim()) {
+      throw new CcRunArgError('cc-run: command cannot be empty.', true);
+    }
     repo = resolve(positional[0]);
     commandArgs = [positional[1]];
     shellCommand = positional[1];
   } else if (positional.length === 1) {
+    if (positional[0].includes('\0') || !positional[0].trim()) {
+      throw new CcRunArgError('cc-run: command cannot be empty or contain null bytes.', true);
+    }
     commandArgs = [positional[0]];
     shellCommand = positional[0];
   } else {
-    usage();
+    throw new CcRunArgError('cc-run: missing command to execute.', true);
   }
 
   return {
@@ -731,7 +850,17 @@ function runSpawned(
 }
 
 async function main() {
-  const parsed = parseCcRunArgs(process.argv.slice(2));
+  let parsed: CcRunParsedArgs;
+  try {
+    parsed = parseCcRunArgs(process.argv.slice(2));
+  } catch (err) {
+    if (err instanceof CcRunArgError) {
+      console.error(err.message);
+      if (err.showUsage) console.error(USAGE_TEXT);
+      process.exit(err.exitCode);
+    }
+    throw err;
+  }
   const store = new ComputeStore(configuredDataDir() ?? defaultDataDir());
   const snapshot = store.getSnapshot();
   const config = snapshot.config;
